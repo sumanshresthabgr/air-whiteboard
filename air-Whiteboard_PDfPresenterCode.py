@@ -58,10 +58,14 @@ dwell_target = None
 dwell_start_time = 0.0
 DWELL_CLICK_SECONDS = 0.65
 
-# Drawing & Shape States
+# Velocity-Adaptive Drawing & Shape States
 prev_x, prev_y = None, None
+mid_x, mid_y = None, None
 smooth_x, smooth_y = None, None
-SMOOTHING = 0.42
+MIN_SMOOTHING = 0.25   # High stability for slow/precise writing
+MAX_SMOOTHING = 0.94   # Near-zero lag for fast hand movements
+SPEED_LOW_PX = 5.0
+SPEED_HIGH_PX = 38.0
 
 shape_start = None
 tools = ['FREE', 'LINE', 'RECT', 'CIRCLE', 'CLEAR', 'OPEN PDF']
@@ -79,14 +83,15 @@ current_color = colors['RED']
 # Mouse Cursor State
 mouse_x, mouse_y = None, None
 mouse_down = False
+mouse_panning = False
 mouse_prev_x, mouse_prev_y = None, None
 mouse_shape_start = None
 
 # Index Finger Flick Scroll & Palm Tracking
 palm_x_history = []
 prev_palm_pos = None
-base_tip_offset_y = None  # Locked neutral vertical offset (tip.y - mcp.y) / palm_len
-flick_state = "NEUTRAL"   # 'NEUTRAL', 'FLICKED_UP', 'FLICKED_DOWN'
+base_tip_offset_y = None
+flick_state = "NEUTRAL"
 flick_state_time = 0.0
 last_scroll_dir = "NONE"
 scroll_feedback_until = 0.0
@@ -95,8 +100,54 @@ last_ui_action_time = 0.0
 PAGE_TURN_COOLDOWN = 0.9
 
 
+def adaptive_smooth_point(raw_x, raw_y, cur_smooth_x, cur_smooth_y):
+    """
+    Dynamically scales smoothing factor based on hand velocity:
+    - Slow hand -> low alpha (smooths out micro-jitter)
+    - Fast hand -> high alpha up to 0.94 (follows rapid strokes immediately without lag)
+    """
+    if cur_smooth_x is None or cur_smooth_y is None:
+        return float(raw_x), float(raw_y), 0.0
+
+    dist = math.hypot(raw_x - cur_smooth_x, raw_y - cur_smooth_y)
+    t = max(0.0, min(1.0, (dist - SPEED_LOW_PX) / (SPEED_HIGH_PX - SPEED_LOW_PX)))
+    alpha = MIN_SMOOTHING + t * (MAX_SMOOTHING - MIN_SMOOTHING)
+
+    nx = alpha * raw_x + (1.0 - alpha) * cur_smooth_x
+    ny = alpha * raw_y + (1.0 - alpha) * cur_smooth_y
+    return nx, ny, dist
+
+
+def draw_smooth_stroke(canvas, p0, p1, p2, color, thickness=5):
+    """
+    Draws a continuous quadratic Bezier curve across (p0 -> p1 -> p2) so fast hand
+    strokes remain fluid and rounded rather than choppy straight segments.
+    """
+    if p0 is None or p1 is None:
+        return
+    if p2 is None:
+        cv2.line(canvas, (int(p0[0]), int(p0[1])), (int(p1[0]), int(p1[1])), color, thickness, cv2.LINE_AA)
+        return
+
+    # Midpoints for C1-continuous quadratic spline
+    m1 = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+    m2 = ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
+
+    seg_len = math.hypot(m2[0] - m1[0], m2[1] - m1[1])
+    steps = max(2, int(seg_len / 3.0))
+
+    prev_pt = (int(round(m1[0])), int(round(m1[1])))
+    for i in range(1, steps + 1):
+        t = i / steps
+        inv_t = 1.0 - t
+        bx = inv_t * inv_t * m1[0] + 2.0 * inv_t * t * p1[0] + t * t * m2[0]
+        by = inv_t * inv_t * m1[1] + 2.0 * inv_t * t * p1[1] + t * t * m2[1]
+        cur_pt = (int(round(bx)), int(round(by)))
+        cv2.line(canvas, prev_pt, cur_pt, color, thickness, cv2.LINE_AA)
+        prev_pt = cur_pt
+
+
 def refresh_directory(path):
-    """Lists parent folder, subdirectories, and PDF files in the given directory."""
     items = [(".. (Parent Folder)", os.path.dirname(path), "DIR")]
     try:
         entries = sorted(os.listdir(path), key=lambda s: s.lower())
@@ -126,7 +177,7 @@ def load_pdf_file(path):
     page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
     pdf_scroll_y = 0
     last_scroll_dir = "NONE"
-    app_mode = 'READ'  # Automatically switch to READ mode when opening a PDF so index scrolling works right away
+    app_mode = 'READ'
     pdf_full_img = render_pdf_page_highres(0)
 
 
@@ -141,6 +192,14 @@ def close_pdf_file():
     pdf_full_img = None
     pdf_scroll_y = 0
     last_scroll_dir = "NONE"
+
+
+def scroll_pdf_by(delta_px):
+    global pdf_scroll_y
+    if pdf_doc is None or pdf_full_img is None:
+        return
+    max_scroll = max(0, pdf_full_img.shape[0] - (h - 115))
+    pdf_scroll_y = max(0, min(max_scroll, pdf_scroll_y + delta_px))
 
 
 def change_pdf_page(delta):
@@ -198,12 +257,6 @@ def get_finger_states(landmarks):
 
 
 def get_index_joint_angle(landmarks):
-    """
-    Computes the interior angle (in degrees) at the index PIP joint (landmark 6)
-    between MCP (5) -> PIP (6) -> TIP (8).
-    ~165-180 deg = straight index finger
-    <130 deg = index finger hooked/bent downward
-    """
     a = np.array([landmarks[5].x, landmarks[5].y])
     b = np.array([landmarks[6].x, landmarks[6].y])
     c = np.array([landmarks[8].x, landmarks[8].y])
@@ -217,10 +270,6 @@ def get_index_joint_angle(landmarks):
 
 
 def get_index_vertical_reach(landmarks):
-    """
-    Normalized height of index fingertip (8) above index MCP (5), scaled by palm length (0 to 9).
-    Positive = pointing above knuckle; increases when flicking upward.
-    """
     palm_len = math.dist((landmarks[0].x, landmarks[0].y), (landmarks[9].x, landmarks[9].y))
     if palm_len < 1e-5:
         return 0.75
@@ -253,13 +302,21 @@ def is_palm_shaking(palm_x, now):
 def commit_shape(canvas, tool, start_pt, end_pt, color, thickness=4):
     if start_pt is None or end_pt is None:
         return
+    sp = (int(start_pt[0]), int(start_pt[1]))
+    ep = (int(end_pt[0]), int(end_pt[1]))
     if tool == 'LINE':
-        cv2.line(canvas, start_pt, end_pt, color, thickness, cv2.LINE_AA)
+        cv2.line(canvas, sp, ep, color, thickness, cv2.LINE_AA)
     elif tool == 'RECT':
-        cv2.rectangle(canvas, start_pt, end_pt, color, thickness, cv2.LINE_AA)
+        cv2.rectangle(canvas, sp, ep, color, thickness, cv2.LINE_AA)
     elif tool == 'CIRCLE':
-        radius = int(math.dist(start_pt, end_pt))
-        cv2.circle(canvas, start_pt, radius, color, thickness, cv2.LINE_AA)
+        radius = int(math.dist(sp, ep))
+        cv2.circle(canvas, sp, radius, color, thickness, cv2.LINE_AA)
+
+
+def reset_stroke_history():
+    global prev_x, prev_y, mid_x, mid_y
+    prev_x, prev_y = None, None
+    mid_x, mid_y = None, None
 
 
 def get_active_tools():
@@ -311,6 +368,27 @@ def handle_toolbar_click(x, y):
     return True
 
 
+def handle_pdf_side_controls(x, y):
+    if pdf_doc is None or browser_open:
+        return False
+    bx1, bx2 = w - 75, w - 12
+    if not (bx1 <= x <= bx2):
+        return False
+    if 90 <= y <= 140:
+        scroll_pdf_by(-SCROLL_STEP_PX)
+        return True
+    if 150 <= y <= 200:
+        scroll_pdf_by(SCROLL_STEP_PX)
+        return True
+    if 215 <= y <= 265:
+        change_pdf_page(-1)
+        return True
+    if 275 <= y <= 325:
+        change_pdf_page(1)
+        return True
+    return False
+
+
 def handle_browser_mouse_click(x, y):
     global browser_open, current_dir, dir_items, browser_scroll_idx
     panel_x1, panel_y1 = 140, 95
@@ -346,8 +424,8 @@ def handle_browser_mouse_click(x, y):
 
 
 def mouse_callback(event, x, y, flags, param):
-    global mouse_x, mouse_y, mouse_down, mouse_prev_x, mouse_prev_y, mouse_shape_start
-    global pdf_scroll_y, browser_scroll_idx
+    global mouse_x, mouse_y, mouse_down, mouse_panning, mouse_prev_x, mouse_prev_y, mouse_shape_start
+    global browser_scroll_idx
 
     mouse_x, mouse_y = x, y
 
@@ -358,6 +436,13 @@ def mouse_callback(event, x, y, flags, param):
         if browser_open:
             handle_browser_mouse_click(x, y)
             return
+        if handle_pdf_side_controls(x, y):
+            return
+
+        if app_mode == 'READ' and pdf_doc is not None:
+            mouse_panning = True
+            mouse_prev_x, mouse_prev_y = x, y
+            return
 
         if app_mode == 'WRITE':
             mouse_down = True
@@ -365,19 +450,29 @@ def mouse_callback(event, x, y, flags, param):
             if current_tool in ('LINE', 'RECT', 'CIRCLE'):
                 mouse_shape_start = (x, y)
 
+    elif event == cv2.EVENT_MBUTTONDOWN:
+        if pdf_doc is not None and not browser_open:
+            mouse_panning = True
+            mouse_prev_x, mouse_prev_y = x, y
+
     elif event == cv2.EVENT_MOUSEMOVE:
-        if mouse_down and app_mode == 'WRITE' and not browser_open and y > 72:
+        if mouse_panning and mouse_prev_y is not None:
+            dy = y - mouse_prev_y
+            scroll_pdf_by(-dy)
+            mouse_prev_x, mouse_prev_y = x, y
+        elif mouse_down and app_mode == 'WRITE' and not browser_open and y > 72:
             if current_tool == 'FREE':
                 if mouse_prev_x is not None and mouse_prev_y is not None:
                     cv2.line(page_canvases[current_page], (mouse_prev_x, mouse_prev_y), (x, y),
                              current_color, 5, cv2.LINE_AA)
                 mouse_prev_x, mouse_prev_y = x, y
 
-    elif event == cv2.EVENT_LBUTTONUP:
+    elif event in (cv2.EVENT_LBUTTONUP, cv2.EVENT_MBUTTONUP):
         if mouse_down and app_mode == 'WRITE':
             if current_tool in ('LINE', 'RECT', 'CIRCLE') and mouse_shape_start is not None:
                 commit_shape(page_canvases[current_page], current_tool, mouse_shape_start, (x, y), current_color)
         mouse_down = False
+        mouse_panning = False
         mouse_prev_x, mouse_prev_y = None, None
         mouse_shape_start = None
 
@@ -393,13 +488,20 @@ def mouse_callback(event, x, y, flags, param):
         if browser_open:
             browser_scroll_idx = max(0, browser_scroll_idx + step)
         elif pdf_doc is not None:
-            max_scroll = max(0, pdf_full_img.shape[0] - (h - 115)) if pdf_full_img is not None else 0
-            pdf_scroll_y = max(0, min(max_scroll, pdf_scroll_y + step * 90))
+            scroll_pdf_by(step * 90)
 
 
 WINDOW_NAME = "Air Whiteboard & PDF Touchpad"
 cv2.namedWindow(WINDOW_NAME)
 cv2.setMouseCallback(WINDOW_NAME, mouse_callback)
+
+
+def is_hovered(x1, y1, x2, y2):
+    if mouse_x is not None and x1 <= mouse_x <= x2 and y1 <= mouse_y <= y2:
+        return True
+    if smooth_x is not None and x1 <= smooth_x <= x2 and y1 <= smooth_y <= y2:
+        return True
+    return False
 
 
 def draw_toolbar(img):
@@ -412,19 +514,19 @@ def draw_toolbar(img):
         x2, y2 = x1 + box_w, y1 + box_h
         cv2.rectangle(img, (x1, y1), (x2, y2), colors[name], -1)
         is_sel = (colors[name] == current_color) and (app_mode == 'WRITE')
-        cv2.rectangle(img, (x1, y1), (x2, y2), (255, 255, 255), 3 if is_sel else 1)
+        border_col = (0, 255, 255) if is_hovered(x1, y1, x2, y2) else (255, 255, 255)
+        cv2.rectangle(img, (x1, y1), (x2, y2), border_col, 3 if (is_sel or is_hovered(x1, y1, x2, y2)) else 1)
         txt_col = (0, 0, 0) if name == 'YELLOW' else (255, 255, 255)
         cv2.putText(img, name, (x1 + 6, y1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, txt_col, 2)
 
-    # Read / Write Mode Toggle Button
     mode_x1 = 12 + len(color_names) * (box_w + gap) + 10
     mode_x2 = mode_x1 + 128
     mode_col = (0, 150, 255) if app_mode == 'READ' else (200, 90, 0)
     cv2.rectangle(img, (mode_x1, 12), (mode_x2, 60), mode_col, -1)
-    cv2.rectangle(img, (mode_x1, 12), (mode_x2, 60), (255, 255, 255), 2)
+    border_col = (0, 255, 255) if is_hovered(mode_x1, 12, mode_x2, 60) else (255, 255, 255)
+    cv2.rectangle(img, (mode_x1, 12), (mode_x2, 60), border_col, 2)
     cv2.putText(img, f"MODE: {app_mode}", (mode_x1 + 10, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 2)
 
-    # Tool Buttons on Right
     active_tools = get_active_tools()
     tool_w = 88
     start_x = w - (len(active_tools) * (tool_w + gap)) - 12
@@ -440,12 +542,27 @@ def draw_toolbar(img):
             is_active = (tool == current_tool) and (app_mode == 'WRITE')
             bg_col = (0, 140, 255) if is_active else (58, 58, 58)
         cv2.rectangle(img, (x1, y1), (x2, y2), bg_col, -1)
-        cv2.rectangle(img, (x1, y1), (x2, y2), (220, 220, 220), 1)
+        border_col = (0, 255, 255) if is_hovered(x1, y1, x2, y2) else (220, 220, 220)
+        cv2.rectangle(img, (x1, y1), (x2, y2), border_col, 2 if is_hovered(x1, y1, x2, y2) else 1)
         cv2.putText(img, tool, (x1 + 6, y1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 2)
 
     if pdf_doc is not None:
         page_txt = f"Page {current_page + 1}/{total_pages}"
         cv2.putText(img, page_txt, (mode_x2 + 16, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 200), 2)
+
+        if not browser_open:
+            bx1, bx2 = w - 75, w - 12
+            side_btns = [
+                (90, 140, "UP"),
+                (150, 200, "DOWN"),
+                (215, 265, "PREV"),
+                (275, 325, "NEXT"),
+            ]
+            for by1, by2, lbl in side_btns:
+                hov = is_hovered(bx1, by1, bx2, by2)
+                cv2.rectangle(img, (bx1, by1), (bx2, by2), (80, 95, 120) if hov else (45, 48, 55), -1)
+                cv2.rectangle(img, (bx1, by1), (bx2, by2), (0, 255, 255) if hov else (180, 180, 180), 1)
+                cv2.putText(img, lbl, (bx1 + 10, by1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
 
 def draw_file_browser(img, hand_x, hand_y, is_clicking, now):
@@ -539,7 +656,7 @@ while cap.isOpened():
     canvas = page_canvases[current_page]
     preview_layer = np.zeros_like(canvas)
     now = time.time()
-    mode = "MOUSE / NO HAND"
+    mode = "MOUSE ACTIVE (NO HAND)"
     single_finger_active = False
 
     if mouse_down and app_mode == 'WRITE' and mouse_shape_start is not None and mouse_x is not None:
@@ -548,14 +665,11 @@ while cap.isOpened():
     if result.hand_landmarks:
         landmarks = result.hand_landmarks[0]
 
-        raw_x = int(landmarks[8].x * w)
-        raw_y = int(landmarks[8].y * h)
+        raw_x = landmarks[8].x * w
+        raw_y = landmarks[8].y * h
 
-        if smooth_x is None:
-            smooth_x, smooth_y = raw_x, raw_y
-        else:
-            smooth_x = int(SMOOTHING * raw_x + (1 - SMOOTHING) * smooth_x)
-            smooth_y = int(SMOOTHING * raw_y + (1 - SMOOTHING) * smooth_y)
+        # Velocity-adaptive smoothing: tracks fast hand strokes instantly, smooths slow jitter
+        smooth_x, smooth_y, hand_speed_px = adaptive_smooth_point(raw_x, raw_y, smooth_x, smooth_y)
 
         index_up, middle_up, ring_up, pinky_up = get_finger_states(landmarks)
         joint_angle = get_index_joint_angle(landmarks)
@@ -566,9 +680,7 @@ while cap.isOpened():
         prev_palm_pos = wrist_pos
 
         other_fingers_down = (not middle_up) and (not ring_up) and (not pinky_up)
-        # Closed punch/fist: all 4 fingers folded tightly (angle < 95 deg and tip below knuckle)
         is_fist_punch = (not index_up) and other_fingers_down and (joint_angle < 95.0) and (vertical_reach < 0.22)
-        # Index-only posture includes straight index, hooked/flicked-down index, and lifted index
         index_only_posture = other_fingers_down and (not is_fist_punch)
         two_fingers_up = index_up and middle_up and (not ring_up) and (not pinky_up)
 
@@ -587,24 +699,21 @@ while cap.isOpened():
             if shape_start is not None:
                 commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                 shape_start = None
-            prev_x, prev_y = None, None
+            reset_stroke_history()
 
-        # 2. INDEX FINGER ONLY -> Index Flick Scroll (READ mode / Browser) OR Draw (WRITE mode)
+        # 2. INDEX FINGER ONLY -> Index Flick Scroll (READ mode / Browser) OR Adaptive Draw (WRITE mode)
         elif index_only_posture:
             single_finger_active = (joint_angle > 140.0)
             palm_x_history.clear()
             prev_touch_x, prev_touch_y = None, None
 
-            # Reset stale flick if held too long (> 1.4s)
             if flick_state != "NEUTRAL" and (now - flick_state_time) > 1.4:
                 flick_state = "NEUTRAL"
 
-            # Calibrate locked neutral reach only when index finger is straight & relaxed
             if flick_state == "NEUTRAL" and 148.0 <= joint_angle <= 172.0:
                 if base_tip_offset_y is None:
                     base_tip_offset_y = vertical_reach
                 else:
-                    # Very slow drift so quick flicks are never absorbed
                     base_tip_offset_y = 0.97 * base_tip_offset_y + 0.03 * vertical_reach
 
             if base_tip_offset_y is None:
@@ -612,20 +721,16 @@ while cap.isOpened():
 
             reach_delta = vertical_reach - base_tip_offset_y
 
-            # Trigger flick transitions when whole arm isn't rapidly sweeping across screen
             if palm_speed < 0.035:
                 if flick_state == "NEUTRAL":
-                    # FLICK DOWN: bend/hook index finger downward (angle drops < 136 deg or reach drops -0.14)
                     if joint_angle < 136.0 or reach_delta < -0.14:
                         flick_state = "FLICKED_DOWN"
                         flick_state_time = now
-                    # FLICK UP: lift/snap index finger higher above resting position (reach_delta > +0.10)
                     elif reach_delta > 0.10:
                         flick_state = "FLICKED_UP"
                         flick_state_time = now
 
                 elif flick_state == "FLICKED_DOWN":
-                    # Returned straight to neutral -> 1 Scroll Down!
                     if joint_angle >= 148.0 and reach_delta >= -0.07:
                         flick_state = "NEUTRAL"
                         if browser_open:
@@ -633,13 +738,11 @@ while cap.isOpened():
                             last_scroll_dir = "DOWN"
                             scroll_feedback_until = now + 0.85
                         elif pdf_doc is not None and app_mode == 'READ':
-                            max_scroll = max(0, pdf_full_img.shape[0] - (h - 115)) if pdf_full_img is not None else 0
-                            pdf_scroll_y = min(max_scroll, pdf_scroll_y + SCROLL_STEP_PX)
+                            scroll_pdf_by(SCROLL_STEP_PX)
                             last_scroll_dir = "DOWN"
                             scroll_feedback_until = now + 0.85
 
                 elif flick_state == "FLICKED_UP":
-                    # Returned back down to neutral -> 1 Scroll Up!
                     if reach_delta <= 0.045:
                         flick_state = "NEUTRAL"
                         if browser_open:
@@ -647,12 +750,13 @@ while cap.isOpened():
                             last_scroll_dir = "UP"
                             scroll_feedback_until = now + 0.85
                         elif pdf_doc is not None and app_mode == 'READ':
-                            pdf_scroll_y = max(0, pdf_scroll_y - SCROLL_STEP_PX)
+                            scroll_pdf_by(-SCROLL_STEP_PX)
                             last_scroll_dir = "UP"
                             scroll_feedback_until = now + 0.85
 
             if browser_open:
                 mode = f"FILE BROWSER [{flick_state}] - HOOK/LIFT INDEX + RETURN TO SCROLL"
+                reset_stroke_history()
             elif app_mode == 'READ':
                 if now < scroll_feedback_until:
                     mode = f"READ MODE: 1 SCROLL {last_scroll_dir}!"
@@ -661,17 +765,26 @@ while cap.isOpened():
                 elif flick_state == "FLICKED_DOWN":
                     mode = "READ MODE: HOOKED DOWN -> RETURN TO NEUTRAL FOR 1 SCROLL DOWN"
                 else:
-                    mode = f"READ MODE [READY] (Angle:{int(joint_angle)}d | Flick Up/Down + Return)"
+                    mode = "READ MODE [READY] (Index Flick Up/Down | Mouse Drag/Wheel/Click)"
                 if shape_start is not None:
                     commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                     shape_start = None
-                prev_x, prev_y = None, None
+                reset_stroke_history()
             else:
-                mode = f"WRITE MODE ({current_tool})"
+                speed_tag = "FAST TRACK" if hand_speed_px > 20.0 else "PRECISION"
+                mode = f"WRITE MODE ({current_tool} | {speed_tag})"
                 if current_tool == 'FREE':
-                    if prev_x is not None and prev_y is not None:
-                        cv2.line(canvas, (prev_x, prev_y), (smooth_x, smooth_y), current_color, 5, cv2.LINE_AA)
-                    prev_x, prev_y = smooth_x, smooth_y
+                    if prev_x is None:
+                        prev_x, prev_y = smooth_x, smooth_y
+                    elif mid_x is None:
+                        mid_x, mid_y = smooth_x, smooth_y
+                        cv2.line(canvas, (int(prev_x), int(prev_y)), (int(mid_x), int(mid_y)),
+                                 current_color, 5, cv2.LINE_AA)
+                    else:
+                        draw_smooth_stroke(canvas, (prev_x, prev_y), (mid_x, mid_y),
+                                           (smooth_x, smooth_y), current_color, 5)
+                        prev_x, prev_y = mid_x, mid_y
+                        mid_x, mid_y = smooth_x, smooth_y
                 elif current_tool in ('LINE', 'RECT', 'CIRCLE'):
                     if shape_start is None:
                         shape_start = (smooth_x, smooth_y)
@@ -687,10 +800,10 @@ while cap.isOpened():
             if shape_start is not None:
                 commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                 shape_start = None
-            prev_x, prev_y = None, None
+            reset_stroke_history()
 
-            if 12 <= smooth_y <= 60 and (now - last_ui_action_time) > 0.65:
-                if handle_toolbar_click(smooth_x, smooth_y):
+            if (now - last_ui_action_time) > 0.65:
+                if handle_toolbar_click(smooth_x, smooth_y) or handle_pdf_side_controls(smooth_x, smooth_y):
                     last_ui_action_time = now
 
             if prev_touch_x is not None and pdf_doc is not None and not browser_open:
@@ -712,7 +825,7 @@ while cap.isOpened():
             if shape_start is not None:
                 commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                 shape_start = None
-            prev_x, prev_y = None, None
+            reset_stroke_history()
             prev_touch_x, prev_touch_y = None, None
 
             palm_cx = int(landmarks[9].x * w)
@@ -728,7 +841,7 @@ while cap.isOpened():
         if shape_start is not None and smooth_x is not None:
             commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
             shape_start = None
-        prev_x, prev_y = None, None
+        reset_stroke_history()
         smooth_x, smooth_y = None, None
         prev_touch_x, prev_touch_y = None, None
         base_tip_offset_y = None
@@ -758,8 +871,9 @@ while cap.isOpened():
     if browser_open:
         draw_file_browser(output, smooth_x, smooth_y, single_finger_active, now)
 
-    # Render Hand Cursor + Live Flick State Indicator
+    # Render Hand Cursor Indicator
     if smooth_x is not None and smooth_y is not None:
+        cx, cy = int(round(smooth_x)), int(round(smooth_y))
         if flick_state == "FLICKED_UP":
             cursor_col = (255, 180, 0)
         elif flick_state == "FLICKED_DOWN":
@@ -768,13 +882,19 @@ while cap.isOpened():
             cursor_col = (0, 255, 180) if app_mode == 'READ' else current_color
         else:
             cursor_col = (0, 255, 255)
-        cv2.circle(output, (smooth_x, smooth_y), 9, cursor_col, -1)
-        cv2.circle(output, (smooth_x, smooth_y), 11, (255, 255, 255), 2)
+        cv2.circle(output, (cx, cy), 9, cursor_col, -1)
+        cv2.circle(output, (cx, cy), 11, (255, 255, 255), 2)
         if flick_state != "NEUTRAL":
-            cv2.putText(output, flick_state, (smooth_x + 15, smooth_y + 5),
+            cv2.putText(output, flick_state, (cx + 15, cy + 5),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, cursor_col, 2)
 
-    footer = f"{mode} | [M] Read/Write | [X] Close PDF | [ESC] Exit"
+    # Render Explicit Physical Mouse Crosshair Cursor
+    if mouse_x is not None and mouse_y is not None:
+        cv2.line(output, (mouse_x - 10, mouse_y), (mouse_x + 10, mouse_y), (255, 255, 255), 2)
+        cv2.line(output, (mouse_x, mouse_y - 10), (mouse_x, mouse_y + 10), (255, 255, 255), 2)
+        cv2.circle(output, (mouse_x, mouse_y), 5, (255, 0, 220), -1)
+
+    footer = f"{mode} | Mouse: Click/Drag/Wheel | [M] Read/Write | [X] Close PDF | [ESC] Exit"
     cv2.putText(output, footer, (15, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (235, 235, 235), 1)
 
     cv2.imshow(WINDOW_NAME, output)
