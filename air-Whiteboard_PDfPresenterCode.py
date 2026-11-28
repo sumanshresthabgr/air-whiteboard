@@ -79,6 +79,7 @@ current_color = colors['RED']
 palm_x_history = []
 prev_palm_pos = None
 prev_curl_ratio = None
+last_scroll_dir = "NONE"  # Tracks 'UP', 'DOWN', or 'NONE'
 prev_touch_x, prev_touch_y = None, None
 last_ui_action_time = 0.0
 PAGE_TURN_COOLDOWN = 0.9
@@ -108,17 +109,18 @@ dir_items = refresh_directory(current_dir)
 
 
 def load_pdf_file(path):
-    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y
+    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir
     pdf_doc = pymupdf.open(path)
     total_pages = len(pdf_doc)
     current_page = 0
     page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
     pdf_scroll_y = 0
+    last_scroll_dir = "NONE"
     pdf_full_img = render_pdf_page_highres(0)
 
 
 def close_pdf_file():
-    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y
+    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir
     if pdf_doc is not None:
         pdf_doc.close()
     pdf_doc = None
@@ -127,6 +129,7 @@ def close_pdf_file():
     page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
     pdf_full_img = None
     pdf_scroll_y = 0
+    last_scroll_dir = "NONE"
 
 
 def render_pdf_page_highres(page_idx):
@@ -174,7 +177,8 @@ def get_finger_curl_ratio(landmarks):
     """
     Measures finger extension/curl relative to the palm (wrist=0, middle_mcp=9).
     Higher (~1.7 - 2.0) = fingers extended up.
-    Lower (~0.8 - 1.3) = half-fingers curled downward.
+    Mid (~0.85 - 1.5) = half-finger curl zone for scrolling.
+    Low (<= 0.78) = closed fist / punch (scroll lock).
     """
     palm_len = math.dist((landmarks[0].x, landmarks[0].y), (landmarks[9].x, landmarks[9].y))
     if palm_len < 1e-5:
@@ -387,11 +391,29 @@ while cap.isOpened():
         # Strict Finger Combinations
         only_index_up = index_up and (not middle_up) and (not ring_up) and (not pinky_up)
         two_fingers_up = index_up and middle_up and (not ring_up) and (not pinky_up)
-        # Half-finger wave or open hand (excludes single-finger pointing & tight closed fist)
-        multi_finger_active = (not only_index_up) and (not two_fingers_up) and (curl_ratio > 0.72)
+        # Fist / Punch detected when all 4 fingers are closed AND curl_ratio drops <= 0.78
+        is_fist_punch = (not index_up) and (not middle_up) and (not ring_up) and (not pinky_up) and (curl_ratio <= 0.78)
+        # Half-finger scroll zone (excludes single-finger pointing, two-finger cursor, and closed punch)
+        multi_finger_active = (not only_index_up) and (not two_fingers_up) and (not is_fist_punch) and (curl_ratio > 0.78)
 
-        # 1. ONLY INDEX FINGER UP -> Draw (in WRITE mode) OR Laser Pointer / Click Files (in READ mode)
-        if only_index_up:
+        # 1. PUNCH / CLOSED FIST -> Immediately Freeze & Stop Scroll at Current Position
+        if is_fist_punch:
+            if last_scroll_dir == "UP":
+                mode = "PUNCH LOCK: STOPPED AT SCROLL UP"
+            elif last_scroll_dir == "DOWN":
+                mode = "PUNCH LOCK: STOPPED AT SCROLL DOWN"
+            else:
+                mode = "PUNCH LOCKED (SCROLL FROZEN)"
+            palm_x_history.clear()
+            prev_curl_ratio = None
+            prev_touch_x, prev_touch_y = None, None
+            if shape_start is not None:
+                commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
+                shape_start = None
+            prev_x, prev_y = None, None
+
+        # 2. ONLY INDEX FINGER UP -> Draw (in WRITE mode) OR Laser Pointer / Click Files (in READ mode)
+        elif only_index_up:
             single_finger_active = True
             palm_x_history.clear()
             prev_touch_x, prev_touch_y = None, None
@@ -416,7 +438,7 @@ while cap.isOpened():
                         shape_start = (smooth_x, smooth_y)
                     commit_shape(preview_layer, current_tool, shape_start, (smooth_x, smooth_y), current_color)
 
-        # 2. TWO FINGERS UP -> Toolbar Selection & Horizontal Page Swipe (No whole-hand vertical scroll)
+        # 3. TWO FINGERS UP -> Toolbar Selection & Horizontal Page Swipe
         elif two_fingers_up:
             mode = "AIR CURSOR (TOOLBAR / SWIPE PAGE)"
             palm_x_history.clear()
@@ -476,17 +498,19 @@ while cap.isOpened():
                         page_canvases.setdefault(current_page, np.zeros((h, w, 3), dtype=np.uint8))
                         pdf_full_img = render_pdf_page_highres(current_page)
                         pdf_scroll_y = 0
+                        last_scroll_dir = "NONE"
                         last_ui_action_time = now
                     elif dx > 0 and current_page > 0:
                         current_page -= 1
                         page_canvases.setdefault(current_page, np.zeros((h, w, 3), dtype=np.uint8))
                         pdf_full_img = render_pdf_page_highres(current_page)
                         pdf_scroll_y = 0
+                        last_scroll_dir = "NONE"
                         last_ui_action_time = now
 
             prev_touch_x, prev_touch_y = smooth_x, smooth_y
 
-        # 3. STATIONARY HALF-FINGER CURL -> Natural Vertical Scroll (Whole-hand hover ignored!)
+        # 4. STATIONARY HALF-FINGER CURL -> Natural Vertical Scroll (Whole-hand hover ignored!)
         elif multi_finger_active:
             if shape_start is not None:
                 commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
@@ -500,16 +524,21 @@ while cap.isOpened():
             d_curl = 0.0 if prev_curl_ratio is None else (curl_ratio - prev_curl_ratio)
             prev_curl_ratio = curl_ratio
 
-            # Only respond to finger curl when the hand/wrist itself is relatively stationary (palm_speed < 0.016)
-            if palm_speed < 0.016 and abs(d_curl) > 0.032 and (pdf_doc is not None or browser_open):
+            # Only respond to half-finger curl when hand is stationary AND not snapping closed into a fist (curl_ratio > 0.88)
+            if palm_speed < 0.016 and curl_ratio > 0.88 and abs(d_curl) > 0.036 and (pdf_doc is not None or browser_open):
                 palm_x_history.clear()
+                if d_curl > 0:
+                    last_scroll_dir = "UP"
+                else:
+                    last_scroll_dir = "DOWN"
+
                 if browser_open:
-                    mode = "HALF-FINGER SCROLL (FILES)"
+                    mode = f"SCROLLING {last_scroll_dir} (FILES) - MAKE PUNCH TO STOP"
                     browser_scroll_idx += -1 if d_curl > 0 else 1
                 elif pdf_doc is not None:
-                    mode = "HALF-FINGER SCROLL (PDF)"
-                    # Curling fingers down (d_curl < 0) scrolls page down; extending fingers up scrolls up
-                    pdf_scroll_y = max(0, pdf_scroll_y - int(d_curl * 580))
+                    mode = f"SCROLLING {last_scroll_dir} (PDF) - MAKE PUNCH TO STOP"
+                    max_scroll = max(0, pdf_full_img.shape[0] - (h - 115)) if pdf_full_img is not None else 0
+                    pdf_scroll_y = max(0, min(max_scroll, pdf_scroll_y - int(d_curl * 580)))
             elif app_mode == 'WRITE' and is_palm_shaking(landmarks[9].x, now):
                 mode = "PALM SHAKE ERASER"
                 cv2.circle(canvas, (palm_cx, palm_cy), 55, (0, 0, 0), -1)
@@ -518,18 +547,7 @@ while cap.isOpened():
                 if palm_speed >= 0.016:
                     mode = "HAND MOVING (HOLD HAND STILL & CURL FINGERS TO SCROLL)"
                 else:
-                    mode = "HAND STEADY (CURL FINGERS UP/DOWN TO SCROLL)"
-
-        # 4. TIGHT FIST / PUNCH -> Strictly Locked
-        else:
-            mode = "LOCKED (FIST)"
-            palm_x_history.clear()
-            prev_curl_ratio = None
-            prev_touch_x, prev_touch_y = None, None
-            if shape_start is not None:
-                commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
-                shape_start = None
-            prev_x, prev_y = None, None
+                    mode = "HAND STEADY (CURL FINGERS UP/DOWN | PUNCH TO LOCK)"
     else:
         if shape_start is not None and smooth_x is not None:
             commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
@@ -571,8 +589,8 @@ while cap.isOpened():
         cv2.circle(output, (smooth_x, smooth_y), 9, cursor_col, -1)
         cv2.circle(output, (smooth_x, smooth_y), 11, (255, 255, 255), 2)
 
-    footer = f"{mode} | [M] Read/Write | Steady Hand + Curl Fingers: Scroll | [X] Close PDF | [V] Cam | [ESC] Exit"
-    cv2.putText(output, footer, (15, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 235, 235), 1)
+    footer = f"{mode} | [M] Read/Write | Curl Fingers: Scroll | Punch: Stop & Lock | [X] Close PDF | [ESC] Exit"
+    cv2.putText(output, footer, (15, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (235, 235, 235), 1)
 
     cv2.imshow("Air Whiteboard & PDF Touchpad", output)
 
