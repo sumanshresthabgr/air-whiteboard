@@ -47,6 +47,9 @@ pdf_scroll_y = 0
 SCROLL_STEP_PX = 180
 show_camera_pip = True
 
+# DIP processing preview
+show_dip_preview = False
+
 # App Interaction Mode: 'WRITE' or 'READ'
 app_mode = 'WRITE'
 
@@ -649,8 +652,27 @@ while cap.isOpened():
         continue
 
     frame = cv2.flip(frame, 1)
+
+    # DIP STEP 1: Original Image
+    original_image = frame.copy()
+
+    # DIP STEP 2: Grayscale Conversion
+    gray_image = cv2.cvtColor(
+        original_image, cv2.COLOR_BGR2GRAY
+    )
+
+    # DIP STEP 3: Gaussian Blur
+    blurred_image = cv2.GaussianBlur(
+        gray_image, (5, 5), 0
+    )
+
+    # Keep original RGB image for MediaPipe
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+
+    mp_image = mp.Image(
+        image_format=mp.ImageFormat.SRGB,
+        data=rgb_frame
+    )
 
     result = detector.detect(mp_image)
     canvas = page_canvases[current_page]
@@ -898,8 +920,32 @@ while cap.isOpened():
     cv2.putText(output, footer, (15, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (235, 235, 235), 1)
 
     cv2.imshow(WINDOW_NAME, output)
+    # DIP Processing Preview
+    if show_dip_preview:
+        original_small = cv2.resize(original_image, (400, 225))
+        gray_small = cv2.resize(gray_image, (400, 225))
+        blur_small = cv2.resize(blurred_image, (400, 225))
+
+        gray_small = cv2.cvtColor(gray_small, cv2.COLOR_GRAY2BGR)
+        blur_small = cv2.cvtColor(blur_small, cv2.COLOR_GRAY2BGR)
+
+        cv2.putText(original_small, "ORIGINAL", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+        cv2.putText(gray_small, "GRAYSCALE", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+        cv2.putText(blur_small, "GAUSSIAN BLUR", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+        dip_preview = np.hstack((original_small, gray_small, blur_small))
+        cv2.imshow("DIP Processing Stages", dip_preview)
 
     key = cv2.waitKey(1) & 0xFF
+    if key == ord('p'):
+        show_dip_preview = not show_dip_preview
+        if not show_dip_preview:
+            cv2.destroyWindow("DIP Processing Stages")
     if key == 27:
         break
     elif key == ord('m'):
