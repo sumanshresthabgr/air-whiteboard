@@ -942,7 +942,16 @@ while cap.isOpened():
         cv2.imshow("DIP Processing Stages", dip_preview)
 
     key = cv2.waitKey(1) & 0xFF
-    if key == ord('p'):
+    # Check if DIP preview window was closed
+    if show_dip_preview:
+        if cv2.getWindowProperty(
+            "DIP Processing Stages",
+            cv2.WND_PROP_VISIBLE
+        ) < 1:
+            show_dip_preview = False
+
+    # Press P to show/hide DIP preview        
+    if key == ord('r'):
         show_dip_preview = not show_dip_preview
         if not show_dip_preview:
             cv2.destroyWindow("DIP Processing Stages")
