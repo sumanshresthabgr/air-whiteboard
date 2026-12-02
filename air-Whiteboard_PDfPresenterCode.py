@@ -42,6 +42,9 @@ pdf_doc = None
 total_pages = 0
 current_page = 0
 page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
+undo_stacks = {0: []}
+redo_stacks = {0: []}
+MAX_HISTORY = 30
 pdf_full_img = None
 pdf_scroll_y = 0
 SCROLL_STEP_PX = 180
@@ -148,6 +151,34 @@ def draw_smooth_stroke(canvas, p0, p1, p2, color, thickness=5):
         cur_pt = (int(round(bx)), int(round(by)))
         cv2.line(canvas, prev_pt, cur_pt, color, thickness, cv2.LINE_AA)
         prev_pt = cur_pt
+        
+#for redo undo
+def save_undo_state(page_idx):
+    undo_stacks.setdefault(page_idx, [])
+    redo_stacks.setdefault(page_idx, [])
+
+    undo_stacks[page_idx].append(page_canvases[page_idx].copy())
+
+    if len(undo_stacks[page_idx]) > MAX_HISTORY:
+        undo_stacks[page_idx].pop(0)
+
+    redo_stacks[page_idx].clear()
+
+
+def undo_action(page_idx):
+    if undo_stacks.get(page_idx):
+        redo_stacks.setdefault(page_idx, []).append(
+            page_canvases[page_idx].copy()
+        )
+        page_canvases[page_idx] = undo_stacks[page_idx].pop()
+
+
+def redo_action(page_idx):
+    if redo_stacks.get(page_idx):
+        undo_stacks.setdefault(page_idx, []).append(
+            page_canvases[page_idx].copy()
+        )
+        page_canvases[page_idx] = redo_stacks[page_idx].pop()
 
 
 def refresh_directory(path):
@@ -173,11 +204,13 @@ dir_items = refresh_directory(current_dir)
 
 
 def load_pdf_file(path):
-    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir, app_mode
+    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir, app_mode, undo_stacks, redo_stacks
     pdf_doc = pymupdf.open(path)
     total_pages = len(pdf_doc)
     current_page = 0
     page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
+    undo_stacks = {0: []}
+    redo_stacks = {0: []}
     pdf_scroll_y = 0
     last_scroll_dir = "NONE"
     app_mode = 'READ'
@@ -185,13 +218,15 @@ def load_pdf_file(path):
 
 
 def close_pdf_file():
-    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir
+    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir, undo_stacks, redo_stacks
     if pdf_doc is not None:
         pdf_doc.close()
     pdf_doc = None
     total_pages = 0
     current_page = 0
     page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
+    undo_stacks = {0: []}
+    redo_stacks = {0: []}
     pdf_full_img = None
     pdf_scroll_y = 0
     last_scroll_dir = "NONE"
@@ -213,6 +248,8 @@ def change_pdf_page(delta):
     if 0 <= new_page < total_pages:
         current_page = new_page
         page_canvases.setdefault(current_page, np.zeros((h, w, 3), dtype=np.uint8))
+        undo_stacks.setdefault(current_page, [])
+        redo_stacks.setdefault(current_page, [])
         pdf_full_img = render_pdf_page_highres(current_page)
         pdf_scroll_y = 0
         last_scroll_dir = "NONE"
@@ -448,6 +485,7 @@ def mouse_callback(event, x, y, flags, param):
             return
 
         if app_mode == 'WRITE':
+            save_undo_state(current_page)
             mouse_down = True
             mouse_prev_x, mouse_prev_y = x, y
             if current_tool in ('LINE', 'RECT', 'CIRCLE'):
@@ -797,6 +835,7 @@ while cap.isOpened():
                 mode = f"WRITE MODE ({current_tool} | {speed_tag})"
                 if current_tool == 'FREE':
                     if prev_x is None:
+                        save_undo_state(current_page)
                         prev_x, prev_y = smooth_x, smooth_y
                     elif mid_x is None:
                         mid_x, mid_y = smooth_x, smooth_y
@@ -809,6 +848,7 @@ while cap.isOpened():
                         mid_x, mid_y = smooth_x, smooth_y
                 elif current_tool in ('LINE', 'RECT', 'CIRCLE'):
                     if shape_start is None:
+                        save_undo_state(current_page)
                         shape_start = (smooth_x, smooth_y)
                     commit_shape(preview_layer, current_tool, shape_start, (smooth_x, smooth_y), current_color)
 
@@ -955,22 +995,38 @@ while cap.isOpened():
         show_dip_preview = not show_dip_preview
         if not show_dip_preview:
             cv2.destroyWindow("DIP Processing Stages")
-    if key == 27:
+
+    elif key == ord('u'):
+        print("UNDO PRESSED")
+        undo_action(current_page)
+
+    elif key == ord('y'):
+        print("REDO PRESSED")
+        redo_action(current_page)
+
+    elif key == 27:
         break
+
     elif key == ord('m'):
         app_mode = 'READ' if app_mode == 'WRITE' else 'WRITE'
+
     elif key == ord('x'):
         close_pdf_file()
+
     elif key == ord('c') and app_mode == 'WRITE':
         page_canvases[current_page] = np.zeros((h, w, 3), dtype=np.uint8)
+
     elif key == ord('v'):
         show_camera_pip = not show_camera_pip
+
     elif key == ord('o'):
         browser_open = not browser_open
         if browser_open:
             dir_items = refresh_directory(current_dir)
+
     elif key in (81, ord('a')):
         change_pdf_page(-1)
+
     elif key in (83, ord('d')):
         change_pdf_page(1)
 
