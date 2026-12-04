@@ -202,10 +202,15 @@ current_dir = os.path.expanduser("~")
 dir_items = []
 browser_scroll_idx = 0
 browser_scroll_accum = 0.0
-BROWSER_TOGGLE_COOLDOWN = 0.6
+BROWSER_TOGGLE_COOLDOWN = 0.65
 last_browser_toggle_time = 0.0
 
-# Immediate Gesture Selection State (index finger in file browser, two fingers on toolbar/PDF)
+# Dwell Selection State for File Browser (from reference snippet)
+dwell_target = None
+dwell_start_time = 0.0
+DWELL_CLICK_SECONDS = 0.65
+
+# Immediate Gesture Selection State (two fingers on toolbar/PDF)
 last_triggered_target = None
 last_triggered_time = 0.0
 TARGET_RETRIGGER_COOLDOWN = 0.35
@@ -296,15 +301,20 @@ def adaptive_smooth_point(raw_x, raw_y, cur_smooth_x, cur_smooth_y):
     return nx, ny, dist
 
 
-def smooth_selection_cursor(raw_x, raw_y):
+def smooth_selection_cursor(raw_x, raw_y, alpha=0.65):
     global cursor_x, cursor_y
     if cursor_x is None or cursor_y is None:
         cursor_x, cursor_y = float(raw_x), float(raw_y)
     else:
-        alpha = 0.65
         cursor_x = alpha * raw_x + (1.0 - alpha) * cursor_x
         cursor_y = alpha * raw_y + (1.0 - alpha) * cursor_y
     return cursor_x, cursor_y
+
+
+def reset_dwell_state():
+    global dwell_target, dwell_start_time
+    dwell_target = None
+    dwell_start_time = 0.0
 
 
 def draw_smooth_stroke(canvas, p0, p1, p2, color, thickness=5):
@@ -385,32 +395,33 @@ def clear_page_canvas(page_idx):
 
 
 def refresh_directory(path):
+    """Lists parent folder, subdirectories, and PDF files in the given directory."""
     parent = os.path.dirname(path)
     items = [(".. (Parent Folder)", parent if parent else path, "DIR")]
-    dirs = []
-    pdfs = []
     try:
-        with os.scandir(path) as it:
-            for entry in it:
-                name = entry.name
-                if not name or name.startswith("."):
-                    continue
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        dirs.append((f"[DIR] {name}", entry.path, "DIR"))
-                    elif entry.is_file(follow_symlinks=False) and name.lower().endswith(".pdf"):
-                        pdfs.append((f"[PDF] {name}", entry.path, "PDF"))
-                except OSError:
-                    continue
+        entries = sorted(os.listdir(path), key=lambda s: s.lower())
+        for name in entries:
+            if name.startswith("."):
+                continue
+            full = os.path.join(path, name)
+            try:
+                if os.path.isdir(full):
+                    items.append((f"[DIR] {name}", full, "DIR"))
+            except OSError:
+                continue
+        for name in entries:
+            if name.startswith("."):
+                continue
+            full = os.path.join(path, name)
+            try:
+                if os.path.isfile(full) and name.lower().endswith(".pdf"):
+                    items.append((f"[PDF] {name}", full, "PDF"))
+            except OSError:
+                continue
     except PermissionError:
         set_notice(f"Permission denied: {path}")
     except OSError as e:
         set_notice(f"Folder error: {e}")
-
-    dirs.sort(key=lambda x: x[0].lower())
-    pdfs.sort(key=lambda x: x[0].lower())
-    items.extend(dirs)
-    items.extend(pdfs)
     return items
 
 
@@ -423,6 +434,7 @@ def reset_selection_state():
     last_triggered_target = None
     last_triggered_time = 0.0
     browser_scroll_accum = 0.0
+    reset_dwell_state()
 
 
 def open_directory_in_browser(new_path):
@@ -614,6 +626,7 @@ def reset_air_selection():
     global armed_target, cursor_x, cursor_y
     armed_target = None
     cursor_x, cursor_y = None, None
+    reset_dwell_state()
 
 
 def get_active_tools():
@@ -645,9 +658,20 @@ def get_toolbar_layout():
     return color_boxes, mode_box, tool_boxes
 
 
-def activate_toolbar_item(kind, value):
-    global current_color, app_mode, browser_open, current_tool, last_browser_toggle_time
+def toggle_pdf_browser():
+    global browser_open, last_browser_toggle_time
     now = time.time()
+    if (now - last_browser_toggle_time) > BROWSER_TOGGLE_COOLDOWN:
+        browser_open = not browser_open
+        if browser_open:
+            open_directory_in_browser(current_dir)
+        else:
+            reset_selection_state()
+        last_browser_toggle_time = now
+
+
+def activate_toolbar_item(kind, value):
+    global current_color, app_mode, current_tool
     if kind == "COLOR":
         current_color = colors[value]
         app_mode = "WRITE"
@@ -661,14 +685,7 @@ def activate_toolbar_item(kind, value):
         elif value == "CLEAR":
             clear_page_canvas(current_page)
         elif value == "OPEN PDF":
-            if (now - last_browser_toggle_time) >= BROWSER_TOGGLE_COOLDOWN:
-                last_browser_toggle_time = now
-                if not browser_open:
-                    browser_open = True
-                    open_directory_in_browser(current_dir)
-                else:
-                    browser_open = False
-                    reset_selection_state()
+            toggle_pdf_browser()
         elif value == "CLOSE PDF":
             close_pdf_file()
         else:
@@ -993,9 +1010,9 @@ def draw_toolbar(img):
                 cv2.putText(img, lbl, (bx1 + 10, by1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
 
-def draw_file_browser(img, hand_x, hand_y, is_index_choosing, now):
-    """Select folders, PDFs, or CLOSE [X] using one raised index finger."""
-    global browser_scroll_idx, browser_open, armed_target
+def draw_file_browser(img, cursor_pt_x, cursor_pt_y, is_choosing, now):
+    """Extracted file browser & PDF chooser with dwell selection from reference snippet."""
+    global browser_scroll_idx, current_dir, dir_items, browser_open, dwell_target, dwell_start_time
 
     panel_x1, panel_y1 = 140, 95
     panel_x2, panel_y2 = w - 140, h - 55
@@ -1005,10 +1022,10 @@ def draw_file_browser(img, hand_x, hand_y, is_index_choosing, now):
     short_dir = current_dir if len(current_dir) < 62 else "..." + current_dir[-59:]
     cv2.putText(
         img,
-        f"SELECT PDF FILE (1 INDEX): {short_dir}",
+        f"SELECT PDF FILE: {short_dir}",
         (panel_x1 + 20, panel_y1 + 35),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.58,
         (0, 255, 200),
         2,
     )
@@ -1027,27 +1044,26 @@ def draw_file_browser(img, hand_x, hand_y, is_index_choosing, now):
 
     row_h = 46
     list_top = panel_y1 + 60
-    max_rows = max(1, (panel_y2 - list_top - 20) // row_h)
+    max_rows = (panel_y2 - list_top - 20) // row_h
     max_scroll = max(0, len(dir_items) - max_rows)
     browser_scroll_idx = max(0, min(browser_scroll_idx, max_scroll))
 
     hovered_item_id = None
 
     if (
-        hand_x is not None
-        and (close_rect[0] - 8) <= hand_x <= (close_rect[2] + 8)
-        and (close_rect[1] - 6) <= hand_y <= (close_rect[3] + 6)
+        cursor_pt_x is not None
+        and close_rect[0] <= cursor_pt_x <= close_rect[2]
+        and close_rect[1] <= cursor_pt_y <= close_rect[3]
     ):
-        hovered_item_id = "BROWSER_CLOSE"
-        cv2.rectangle(img, (close_rect[0], close_rect[1]), (close_rect[2], close_rect[3]), (0, 255, 255), 2)
-        if is_index_choosing:
-            def _close_browser():
-                global browser_open
+        hovered_item_id = "CLOSE_BTN"
+        if is_choosing:
+            if dwell_target != hovered_item_id:
+                dwell_target = hovered_item_id
+                dwell_start_time = now
+            elif now - dwell_start_time >= DWELL_CLICK_SECONDS:
                 browser_open = False
                 reset_selection_state()
-
-            try_immediate_trigger(hovered_item_id, _close_browser, now)
-            return
+                return
 
     for idx in range(max_rows):
         item_idx = browser_scroll_idx + idx
@@ -1058,31 +1074,33 @@ def draw_file_browser(img, hand_x, hand_y, is_index_choosing, now):
         ry2 = ry1 + row_h - 6
         rx1, rx2 = panel_x1 + 20, panel_x2 - 20
 
-        hand_hover = hand_x is not None and rx1 <= hand_x <= rx2 and (ry1 - 5) <= hand_y <= (ry2 + 5)
-        m_hover = mouse_x is not None and rx1 <= mouse_x <= rx2 and ry1 <= mouse_y <= ry2
-        row_col = (85, 100, 125) if (hand_hover or m_hover) else (48, 50, 58)
+        is_hover = cursor_pt_x is not None and rx1 <= cursor_pt_x <= rx2 and ry1 <= cursor_pt_y <= ry2
+        row_col = (75, 85, 105) if is_hover else (48, 50, 58)
         cv2.rectangle(img, (rx1, ry1), (rx2, ry2), row_col, -1)
-        if hand_hover:
-            cv2.rectangle(img, (rx1, ry1), (rx2, ry2), (0, 255, 255), 2)
 
         text_col = (120, 220, 255) if kind == "DIR" else (140, 255, 160)
         cv2.putText(img, label[:72], (rx1 + 15, ry1 + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, text_col, 2)
 
-        if hand_hover:
+        if is_hover:
             hovered_item_id = f"ROW_{item_idx}"
-            if is_index_choosing:
-                def _select_entry(p=full_path, k=kind):
-                    if k == "DIR":
-                        open_directory_in_browser(p)
-                    elif k == "PDF":
-                        load_pdf_file(p)
+            if is_choosing:
+                if dwell_target != hovered_item_id:
+                    dwell_target = hovered_item_id
+                    dwell_start_time = now
+                else:
+                    progress = min(1.0, (now - dwell_start_time) / DWELL_CLICK_SECONDS)
+                    bar_w = int((rx2 - rx1) * progress)
+                    cv2.rectangle(img, (rx1, ry2 - 4), (rx1 + bar_w, ry2), (0, 255, 180), -1)
+                    if progress >= 1.0:
+                        reset_selection_state()
+                        if kind == "DIR":
+                            open_directory_in_browser(full_path)
+                        elif kind == "PDF":
+                            load_pdf_file(full_path)
+                        break
 
-                if try_immediate_trigger(hovered_item_id, _select_entry, now):
-                    break
-
-    if hovered_item_id is None or not is_index_choosing:
-        if armed_target and armed_target.startswith(("BROWSER_", "ROW_")):
-            armed_target = None
+    if hovered_item_id is None or not is_choosing:
+        reset_dwell_state()
 
 
 pTime = 0.0
@@ -1174,13 +1192,14 @@ while cap.isOpened():
         elif two_fingers_up:
             reset_stroke_history()
             reset_palm_erase()
+            reset_dwell_state()
             if shape_start is not None:
                 commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                 shape_start = None
 
             mid_touch_x = 0.5 * (lmList[8][1] + lmList[12][1])
             mid_touch_y = 0.5 * (lmList[8][2] + lmList[12][2])
-            active_sel_x, active_sel_y = smooth_selection_cursor(mid_touch_x, mid_touch_y)
+            active_sel_x, active_sel_y = smooth_selection_cursor(mid_touch_x, mid_touch_y, alpha=0.65)
 
             in_toolbar_zone = active_sel_y <= 72
             in_side_zone = (
@@ -1194,7 +1213,7 @@ while cap.isOpened():
                 mode = f"CAM #{active_cam_idx} | 2 FINGERS: INSTANT SELECT"
                 reset_touchpad_tracking()
             elif browser_open:
-                mode = f"CAM #{active_cam_idx} | BROWSER OPEN: 1 INDEX TO CHOOSE (WHEEL TO SCROLL)"
+                mode = f"CAM #{active_cam_idx} | BROWSER OPEN: HOLD 1 INDEX TO CHOOSE (WHEEL TO SCROLL)"
                 reset_touchpad_tracking()
             elif app_mode == "READ" and pdf_doc is not None:
                 mode = f"CAM #{active_cam_idx} | READ: 2 FINGERS TOUCHPAD SCROLL"
@@ -1217,10 +1236,11 @@ while cap.isOpened():
                     commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                     shape_start = None
                 reset_stroke_history()
-                browser_sel_x, browser_sel_y = smooth_selection_cursor(raw_x, raw_y)
-                mode = f"CAM #{active_cam_idx} | BROWSER: 1 INDEX CHOOSES FILE/FOLDER"
+                browser_sel_x, browser_sel_y = smooth_selection_cursor(raw_x, raw_y, alpha=0.45)
+                mode = f"CAM #{active_cam_idx} | FILE SELECT (HOLD TO OPEN)"
             elif app_mode == "WRITE":
                 armed_target = None
+                reset_dwell_state()
                 speed_tag = "FAST TRACK" if hand_speed_px > 20.0 else "PRECISION"
                 mode = f"CAM #{active_cam_idx} | WRITE ({current_tool} | {speed_tag})"
                 if current_tool == "FREE":
@@ -1255,6 +1275,7 @@ while cap.isOpened():
                     commit_shape(preview_layer, current_tool, shape_start, (smooth_x, smooth_y), current_color)
             else:
                 armed_target = None
+                reset_dwell_state()
                 if shape_start is not None:
                     commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                     shape_start = None
@@ -1310,8 +1331,12 @@ while cap.isOpened():
     if palm_erasing_active and palm_erase_x is not None and palm_erase_y is not None:
         cv2.circle(display, (int(palm_erase_x), int(palm_erase_y)), PALM_ERASE_RADIUS, (0, 255, 255), 2)
     elif browser_open and len(lmList) == 21 and browser_sel_x is not None and browser_sel_y is not None:
-        cv2.circle(display, (int(browser_sel_x), int(browser_sel_y)), 11, (0, 255, 180), 2)
-        cv2.circle(display, (int(browser_sel_x), int(browser_sel_y)), 3, (0, 255, 255), -1)
+        cx_i, cy_i = int(browser_sel_x), int(browser_sel_y)
+        cv2.circle(display, (cx_i, cy_i), 11, (0, 255, 180), 2)
+        if dwell_target is not None:
+            prog = min(1.0, (now - dwell_start_time) / DWELL_CLICK_SECONDS)
+            cv2.ellipse(display, (cx_i, cy_i), (16, 16), -90, 0, int(360.0 * prog), (0, 255, 255), 3)
+        cv2.circle(display, (cx_i, cy_i), 3, (0, 255, 255), -1)
     elif len(lmList) == 21 and two_fingers_up and active_sel_x is not None and active_sel_y is not None:
         cv2.circle(display, (int(active_sel_x), int(active_sel_y)), 11, (0, 255, 255), 2)
         cv2.circle(display, (int(active_sel_x), int(active_sel_y)), 3, (0, 255, 180), -1)
@@ -1333,7 +1358,7 @@ while cap.isOpened():
     cv2.rectangle(display, (0, h - 32), (w, h), (18, 18, 18), -1)
     status_msg = (
         f"FPS: {int(fps)} | {mode} | "
-        f"[C] Cam [Z] Undo [Y] Redo [K] Clear [H] Skeleton [M] Mode [P] PIP [D] DIP [Q] Quit"
+        f"[C] Cam [Z] Undo [Y] Redo [K] Clear [O] Browser [H] Skeleton [M] Mode [P] PIP [D] DIP [Q] Quit"
     )
     if active_notice:
         status_msg = f"{active_notice}  ||  {status_msg}"
@@ -1363,6 +1388,8 @@ while cap.isOpened():
         redo_action(current_page)
     elif key in (ord("k"), ord("K")):
         clear_page_canvas(current_page)
+    elif key in (ord("o"), ord("O")):
+        toggle_pdf_browser()
     elif key in (ord("h"), ord("H")):
         show_hand_skeleton = not show_hand_skeleton
     elif key in (ord("m"), ord("M")):
