@@ -4,10 +4,18 @@ import urllib.request
 import os
 import time
 import math
+import threading
 import pymupdf
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
+
+try:
+    import speech_recognition as sr
+    VOICE_AVAILABLE = True
+except ImportError:
+    sr = None
+    VOICE_AVAILABLE = False
 
 # ==============================================================================
 # PC / USB CAMERA CONFIG:
@@ -205,7 +213,7 @@ browser_scroll_accum = 0.0
 BROWSER_TOGGLE_COOLDOWN = 0.65
 last_browser_toggle_time = 0.0
 
-# Dwell Selection State for File Browser (from reference snippet)
+# Dwell Selection State for File Browser
 dwell_target = None
 dwell_start_time = 0.0
 DWELL_CLICK_SECONDS = 0.65
@@ -230,6 +238,7 @@ SPEED_HIGH_PX = 38.0
 palm_erasing_active = False
 palm_erase_x, palm_erase_y = None, None
 PALM_ERASE_RADIUS = 52
+voice_erase_armed = False
 
 shape_start = None
 tools = ["UNDO", "REDO", "FREE", "LINE", "RECT", "CIRCLE", "CLEAR", "OPEN PDF"]
@@ -256,12 +265,24 @@ prev_touch_y = None
 SCROLL_GAIN = 2.2
 SCROLL_DEADZONE_PX = 3.0
 
+# Voice Command Queue
+voice_queue = []
+voice_lock = threading.Lock()
+voice_stop_event = threading.Event()
+
 
 def set_notice(msg, duration=2.5):
     global status_notice, status_notice_until
     status_notice = msg
     status_notice_until = time.time() + duration
     print(msg)
+
+
+def enqueue_voice_text(text):
+    if not text:
+        return
+    with voice_lock:
+        voice_queue.append(text.strip().lower())
 
 
 def switch_camera(next_idx=None):
@@ -446,7 +467,128 @@ def open_directory_in_browser(new_path):
     reset_selection_state()
 
 
+def get_downloads_dir():
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, "Downloads"),
+        os.path.join(home, "downloads"),
+    ]
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return home
+
+
+def _normalize_search_text(text):
+    cleaned = text.lower().replace(".pdf", " ")
+    for ch in ("-", "_", ".", "(", ")", "[", "]", ","):
+        cleaned = cleaned.replace(ch, " ")
+    return " ".join(cleaned.split())
+
+
+def _score_candidate(norm_target, tokens, candidate_name, is_dir):
+    norm_cand = _normalize_search_text(candidate_name)
+    if not norm_cand:
+        return 0
+    score = 0
+    if norm_target and norm_target == norm_cand:
+        score += 100
+    elif norm_target and norm_target in norm_cand:
+        score += 40
+    elif norm_target and norm_cand in norm_target:
+        score += 25
+
+    for tok in tokens:
+        if tok in ("folder", "directory", "dir", "pdf", "file"):
+            score += 1
+            continue
+        if tok in norm_cand.split():
+            score += 15
+        elif tok in norm_cand:
+            score += 8
+
+    if score > 0 and is_dir and any(t in ("folder", "directory", "dir") for t in tokens):
+        score += 10
+    return score
+
+
+def open_matching_entry_by_voice(raw_phrase):
+    """Dynamically opens any folder or PDF in the current directory (or Downloads) matching the spoken target."""
+    global browser_open
+    phrase = raw_phrase.strip().lower()
+    for prefix in ("open folder", "open file", "open pdf", "choose folder", "choose file", "choose", "select", "open"):
+        if phrase.startswith(prefix + " "):
+            phrase = phrase[len(prefix):].strip()
+            break
+        if phrase == prefix:
+            phrase = ""
+            break
+
+    norm_target = _normalize_search_text(phrase)
+    tokens = [t for t in norm_target.split() if t]
+    if not tokens:
+        toggle_pdf_browser(force_open=True)
+        set_notice("Voice: Opened file browser")
+        return True
+
+    # 1. Search current directory first, then Downloads as fallback
+    search_roots = [current_dir]
+    dl_dir = get_downloads_dir()
+    if os.path.abspath(dl_dir) != os.path.abspath(current_dir):
+        search_roots.append(dl_dir)
+
+    best_match = None
+    best_score = 0
+
+    for root_idx, root_dir in enumerate(search_roots):
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        # Check immediate entries in root_dir first, then subdirectories up to depth 2
+        for current_root, subdirs, files in os.walk(root_dir):
+            rel_depth = os.path.relpath(current_root, root_dir)
+            depth = 0 if rel_depth == "." else len(rel_depth.split(os.sep))
+            if depth > 2:
+                subdirs[:] = []
+                continue
+
+            for dname in subdirs:
+                if dname.startswith("."):
+                    continue
+                full_d = os.path.join(current_root, dname)
+                sc = _score_candidate(norm_target, tokens, dname, is_dir=True)
+                if sc > 0:
+                    sc -= root_idx * 3 + depth * 2
+                    if sc > best_score:
+                        best_score = sc
+                        best_match = ("DIR", full_d, dname)
+
+            for fname in files:
+                if fname.startswith(".") or not fname.lower().endswith(".pdf"):
+                    continue
+                full_f = os.path.join(current_root, fname)
+                sc = _score_candidate(norm_target, tokens, fname, is_dir=False)
+                if sc > 0:
+                    sc -= root_idx * 3 + depth * 2
+                    if sc > best_score:
+                        best_score = sc
+                        best_match = ("PDF", full_f, fname)
+
+    if best_match is not None and best_score > 0:
+        kind, full_path, display_name = best_match
+        if kind == "DIR":
+            browser_open = True
+            open_directory_in_browser(full_path)
+            set_notice(f"Voice: Opened folder '{display_name}'")
+            return True
+        elif kind == "PDF":
+            return load_pdf_file(full_path)
+
+    set_notice(f"Voice: No matching folder or PDF for '{phrase}'")
+    return False
+
+
 def render_pdf_page_highres(page_idx, doc=None):
+    """Renders the full PDF page scaled cleanly to the viewport width."""
     target_doc = doc if doc is not None else pdf_doc
     if target_doc is None:
         return None
@@ -456,7 +598,7 @@ def render_pdf_page_highres(page_idx, doc=None):
     page = target_doc[page_idx]
     target_w = max(1, w - 80)
     page_w = max(1.0, float(page.rect.width))
-    zoom = min(1.5, max(0.5, (target_w / page_w) * (100.0 / 72.0)))
+    zoom = max(0.5, target_w / page_w)
     mat = pymupdf.Matrix(zoom, zoom)
     pix = page.get_pixmap(matrix=mat, alpha=False)
 
@@ -511,7 +653,7 @@ def load_pdf_file(path):
     browser_open = False
     pdf_full_img = first_page_img
     reset_selection_state()
-    set_notice(f"Opened PDF ({total_pages} pages)")
+    set_notice(f"Opened full PDF: {os.path.basename(path)} ({total_pages} pages)")
     return True
 
 
@@ -537,7 +679,8 @@ def scroll_pdf_by(delta_px):
     global pdf_scroll_y
     if pdf_doc is None or pdf_full_img is None:
         return
-    max_scroll = max(0.0, float(pdf_full_img.shape[0] - (h - 115)))
+    view_h = max(1, h - 115)
+    max_scroll = max(0.0, float(pdf_full_img.shape[0] - view_h))
     pdf_scroll_y = max(0.0, min(max_scroll, pdf_scroll_y + float(delta_px)))
 
 
@@ -565,14 +708,15 @@ def compose_pdf_viewport():
     if pdf_full_img is None:
         return bg
     view_top = 80
-    view_h = h - 115
+    view_h = max(1, h - 115)
     img_h, img_w, _ = pdf_full_img.shape
     max_scroll = max(0, img_h - view_h)
     clamped_scroll = int(max(0, min(round(pdf_scroll_y), max_scroll)))
 
     slice_h = min(view_h, img_h - clamped_scroll)
     y_dest = view_top + (view_h - slice_h) // 2
-    bg[y_dest:y_dest + slice_h, 40:40 + img_w] = pdf_full_img[clamped_scroll:clamped_scroll + slice_h, :]
+    x_dest = max(0, (w - img_w) // 2)
+    bg[y_dest:y_dest + slice_h, x_dest:x_dest + img_w] = pdf_full_img[clamped_scroll:clamped_scroll + slice_h, :]
     return bg
 
 
@@ -658,9 +802,20 @@ def get_toolbar_layout():
     return color_boxes, mode_box, tool_boxes
 
 
-def toggle_pdf_browser():
+def toggle_pdf_browser(force_open=None):
     global browser_open, last_browser_toggle_time
     now = time.time()
+    if force_open is True:
+        browser_open = True
+        open_directory_in_browser(current_dir)
+        last_browser_toggle_time = now
+        return
+    if force_open is False:
+        browser_open = False
+        reset_selection_state()
+        last_browser_toggle_time = now
+        return
+
     if (now - last_browser_toggle_time) > BROWSER_TOGGLE_COOLDOWN:
         browser_open = not browser_open
         if browser_open:
@@ -671,10 +826,12 @@ def toggle_pdf_browser():
 
 
 def activate_toolbar_item(kind, value):
-    global current_color, app_mode, current_tool
+    global current_color, app_mode, current_tool, voice_erase_armed
     if kind == "COLOR":
         current_color = colors[value]
+        current_tool = "FREE"
         app_mode = "WRITE"
+        voice_erase_armed = False
     elif kind == "MODE":
         app_mode = "READ" if app_mode == "WRITE" else "WRITE"
     elif kind == "TOOL":
@@ -691,6 +848,117 @@ def activate_toolbar_item(kind, value):
         else:
             current_tool = value
             app_mode = "WRITE"
+            voice_erase_armed = False
+
+
+def process_voice_commands():
+    global app_mode, current_color, current_tool, browser_scroll_idx, voice_erase_armed, browser_open
+
+    commands = []
+    with voice_lock:
+        if voice_queue:
+            commands = list(voice_queue)
+            voice_queue.clear()
+
+    for cmd in commands:
+        if "close pdf" in cmd or "close browser" in cmd:
+            if browser_open:
+                toggle_pdf_browser(force_open=False)
+                set_notice("Voice: Closed browser")
+            elif pdf_doc is not None:
+                close_pdf_file()
+                set_notice("Voice: Closed PDF")
+        elif cmd in ("downloads", "download", "open downloads", "choose downloads"):
+            dl_dir = get_downloads_dir()
+            browser_open = True
+            open_directory_in_browser(dl_dir)
+            set_notice(f"Voice: Opened Downloads ({dl_dir})")
+        elif cmd in ("open pdf", "open folder", "open file", "file browser"):
+            toggle_pdf_browser(force_open=True)
+            set_notice("Voice: Opened PDF / Folder browser")
+        elif cmd.startswith(("open ", "choose ", "select ")):
+            open_matching_entry_by_voice(cmd)
+        elif "scroll up" in cmd or cmd == "up" or "move up" in cmd:
+            if browser_open:
+                browser_scroll_idx = max(0, browser_scroll_idx - 3)
+            else:
+                scroll_pdf_by(-SCROLL_STEP_PX * 1.5)
+            set_notice("Voice: Scroll Up")
+        elif "scroll down" in cmd or cmd == "down" or "move down" in cmd:
+            if browser_open:
+                browser_scroll_idx += 3
+            else:
+                scroll_pdf_by(SCROLL_STEP_PX * 1.5)
+            set_notice("Voice: Scroll Down")
+        elif "erase" in cmd or "eraser" in cmd:
+            app_mode = "WRITE"
+            voice_erase_armed = True
+            set_notice("Voice: Erase mode ready (open palm to erase or use Clear)")
+        elif "color" in cmd or any(c.lower() in cmd.split() for c in color_names):
+            matched_color = None
+            for cname in color_names:
+                if cname.lower() in cmd.split() or cname.lower() in cmd:
+                    matched_color = cname
+                    break
+            if matched_color:
+                current_color = colors[matched_color]
+                current_tool = "FREE"
+                app_mode = "WRITE"
+                voice_erase_armed = False
+                set_notice(f"Voice: Color -> {matched_color}")
+        elif "undo" in cmd:
+            undo_action(current_page)
+            set_notice("Voice: Undo")
+        elif "redo" in cmd:
+            redo_action(current_page)
+            set_notice("Voice: Redo")
+        elif "clear" in cmd:
+            clear_page_canvas(current_page)
+            set_notice("Voice: Cleared canvas")
+        elif "read mode" in cmd:
+            app_mode = "READ"
+            set_notice("Voice: Mode -> READ")
+        elif "write mode" in cmd or "draw mode" in cmd:
+            app_mode = "WRITE"
+            voice_erase_armed = False
+            set_notice("Voice: Mode -> WRITE")
+
+
+def voice_listener_loop():
+    if not VOICE_AVAILABLE:
+        return
+    try:
+        recognizer = sr.Recognizer()
+        recognizer.pause_threshold = 0.5
+        mic = sr.Microphone()
+    except Exception as e:
+        print(f"Voice mic unavailable: {e}")
+        return
+
+    with mic as source:
+        try:
+            recognizer.adjust_for_ambient_noise(source, duration=0.5)
+        except Exception:
+            pass
+
+    while not voice_stop_event.is_set():
+        try:
+            with mic as source:
+                audio = recognizer.listen(source, timeout=1.5, phrase_time_limit=4.0)
+            phrase = recognizer.recognize_google(audio)
+            if phrase:
+                enqueue_voice_text(phrase)
+        except sr.WaitTimeoutError:
+            continue
+        except sr.UnknownValueError:
+            continue
+        except Exception:
+            time.sleep(0.5)
+
+
+if VOICE_AVAILABLE:
+    voice_thread = threading.Thread(target=voice_listener_loop, daemon=True)
+    voice_thread.start()
 
 
 def activate_side_control(action_name):
@@ -1115,6 +1383,9 @@ while cap.isOpened():
 
     frame = cv2.flip(frame, 1)
 
+    # Apply queued voice commands safely on the main loop
+    process_voice_commands()
+
     # DIP STEP 1: Original Image
     original_image = frame.copy()
 
@@ -1356,8 +1627,9 @@ while cap.isOpened():
 
     active_notice = status_notice if now < status_notice_until else ""
     cv2.rectangle(display, (0, h - 32), (w, h), (18, 18, 18), -1)
+    voice_tag = "VOICE:ON" if VOICE_AVAILABLE else "VOICE:OFF"
     status_msg = (
-        f"FPS: {int(fps)} | {mode} | "
+        f"FPS: {int(fps)} | {voice_tag} | {mode} | "
         f"[C] Cam [Z] Undo [Y] Redo [K] Clear [O] Browser [H] Skeleton [M] Mode [P] PIP [D] DIP [Q] Quit"
     )
     if active_notice:
@@ -1399,6 +1671,7 @@ while cap.isOpened():
     elif key in (ord("d"), ord("D")):
         show_dip_preview = not show_dip_preview
 
+voice_stop_event.set()
 detector.close()
 close_pdf_file()
 cap.release()
