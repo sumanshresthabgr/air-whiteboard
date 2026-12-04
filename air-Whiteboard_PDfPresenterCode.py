@@ -9,31 +9,168 @@ import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
-# 1. Auto-download MediaPipe Hand Landmarker model
+# ==============================================================================
+# PC / USB CAMERA CONFIG:
+#   0 -> Default PC webcam or first USB camera
+#   1, 2, ... -> Additional USB cameras (press [C] at runtime to cycle cameras)
+# ==============================================================================
+CAMERA_INDEX = 0
+MAX_CAMERA_SCAN = 6
+
 MODEL_PATH = "hand_landmarker.task"
-if not os.path.exists(MODEL_PATH):
-    print("Downloading hand_landmarker.task model...")
-    url = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
-    urllib.request.urlretrieve(url, MODEL_PATH)
-
-# 2. Configure MediaPipe Hand Landmarker
-base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
-options = vision.HandLandmarkerOptions(
-    base_options=base_options,
-    num_hands=1,
-    min_hand_detection_confidence=0.45,
-    min_hand_presence_confidence=0.45,
-    min_tracking_confidence=0.45
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 )
-detector = vision.HandLandmarker.create_from_options(options)
 
-cap = cv2.VideoCapture(0)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+# 21-point hand skeleton pairs (matches MediaPipe hand connections)
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),         # Thumb
+    (0, 5), (5, 6), (6, 7), (7, 8),         # Index
+    (5, 9), (9, 10), (10, 11), (11, 12),    # Middle
+    (9, 13), (13, 14), (14, 15), (15, 16),  # Ring
+    (13, 17), (17, 18), (18, 19), (19, 20), # Pinky
+    (0, 17),                                # Palm base to pinky MCP
+]
 
-ret, frame = cap.read()
-if not ret:
-    raise RuntimeError("Could not open webcam.")
+
+class handDetector:
+    def __init__(self, mode=False, maxHands=1, detectionCon=0.45, trackCon=0.45, model_path=MODEL_PATH):
+        self.mode = mode
+        self.maxHands = maxHands
+        self.detectionCon = detectionCon
+        self.trackCon = trackCon
+        self.tipIds = [4, 8, 12, 16, 20]
+
+        self.lmList = []
+        self.normLandmarks = None
+        self._use_tasks = hasattr(mp, "tasks") and hasattr(vision, "HandLandmarker")
+
+        if self._use_tasks:
+            if not os.path.exists(model_path):
+                print(f"Downloading {model_path} model...")
+                urllib.request.urlretrieve(MODEL_URL, model_path)
+            base_options = python.BaseOptions(model_asset_path=model_path)
+            running_mode = (
+                vision.RunningMode.IMAGE if self.mode else vision.RunningMode.VIDEO
+            )
+            options = vision.HandLandmarkerOptions(
+                base_options=base_options,
+                running_mode=running_mode,
+                num_hands=self.maxHands,
+                min_hand_detection_confidence=self.detectionCon,
+                min_hand_presence_confidence=self.trackCon,
+                min_tracking_confidence=self.trackCon,
+            )
+            self.detector = vision.HandLandmarker.create_from_options(options)
+            self._last_ts_ms = 0
+        else:
+            self.mpHands = mp.solutions.hands
+            self.hands = self.mpHands.Hands(
+                self.mode, self.maxHands, self.detectionCon, self.trackCon
+            )
+            self.mpDraw = mp.solutions.drawing_utils
+            self.results = None
+
+    def _next_timestamp_ms(self):
+        now_ms = int(time.time() * 1000)
+        if now_ms <= self._last_ts_ms:
+            now_ms = self._last_ts_ms + 1
+        self._last_ts_ms = now_ms
+        return now_ms
+
+    def findHands(self, img, draw=False):
+        imgRGB = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        self.normLandmarks = None
+
+        if self._use_tasks:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=imgRGB)
+            if self.mode:
+                res = self.detector.detect(mp_image)
+            else:
+                res = self.detector.detect_for_video(mp_image, self._next_timestamp_ms())
+            if res.hand_landmarks:
+                self.normLandmarks = res.hand_landmarks[0]
+        else:
+            self.results = self.hands.process(imgRGB)
+            if self.results.multi_hand_landmarks:
+                self.normLandmarks = self.results.multi_hand_landmarks[0].landmark
+
+        if draw and self.normLandmarks is not None:
+            self.drawLandmarks(img)
+
+        return img
+
+    def drawLandmarks(self, img, radius=4):
+        """Draw full 21-point hand skeleton (green lines + red joint dots) as in the figure."""
+        if self.normLandmarks is None:
+            return img
+        h_img, w_img, _ = img.shape
+        pts = [(int(lm.x * w_img), int(lm.y * h_img)) for lm in self.normLandmarks]
+        for a, b in HAND_CONNECTIONS:
+            cv2.line(img, pts[a], pts[b], (0, 220, 0), 2, cv2.LINE_AA)
+        for px, py in pts:
+            cv2.circle(img, (px, py), radius, (0, 0, 230), cv2.FILLED)
+        return img
+
+    def findPosition(self, img, handNo=0, draw=False):
+        self.lmList = []
+        if self.normLandmarks is not None:
+            h_img, w_img, _ = img.shape
+            for lm_id, lm in enumerate(self.normLandmarks):
+                cx, cy = int(lm.x * w_img), int(lm.y * h_img)
+                self.lmList.append([lm_id, cx, cy])
+                if draw:
+                    cv2.circle(img, (cx, cy), radius=4, color=(0, 0, 230), thickness=cv2.FILLED)
+        return self.lmList
+
+    def fingersUp(self):
+        if not self.lmList or len(self.lmList) < 21:
+            return []
+        fingers = []
+        # Thumb
+        if self.lmList[self.tipIds[0]][1] < self.lmList[self.tipIds[0] - 1][1]:
+            fingers.append(1)
+        else:
+            fingers.append(0)
+
+        # 4 Fingers
+        for idx in range(1, 5):
+            if self.lmList[self.tipIds[idx]][2] < self.lmList[self.tipIds[idx] - 2][2]:
+                fingers.append(1)
+            else:
+                fingers.append(0)
+        return fingers
+
+    def close(self):
+        if self._use_tasks and hasattr(self, "detector"):
+            self.detector.close()
+        elif not self._use_tasks and hasattr(self, "hands"):
+            self.hands.close()
+
+
+detector = handDetector(mode=False, maxHands=1, detectionCon=0.45, trackCon=0.45)
+
+
+def open_pc_camera(preferred_idx=0):
+    candidates = [preferred_idx] + [i for i in range(MAX_CAMERA_SCAN) if i != preferred_idx]
+    for idx in candidates:
+        cap_obj = cv2.VideoCapture(idx)
+        if not cap_obj.isOpened():
+            cap_obj.release()
+            continue
+        cap_obj.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap_obj.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        ok, test_frame = cap_obj.read()
+        if ok and test_frame is not None and test_frame.size > 0:
+            return cap_obj, idx, test_frame
+        cap_obj.release()
+    return None, None, None
+
+
+cap, active_cam_idx, frame = open_pc_camera(CAMERA_INDEX)
+if cap is None or frame is None:
+    raise RuntimeError("Could not open any PC webcam or USB camera.")
 
 h, w, _ = frame.shape
 
@@ -46,45 +183,61 @@ undo_stacks = {0: []}
 redo_stacks = {0: []}
 MAX_HISTORY = 30
 pdf_full_img = None
-pdf_scroll_y = 0
+pdf_page_cache = {}
+pdf_scroll_y = 0.0
 SCROLL_STEP_PX = 180
 show_camera_pip = True
+show_hand_skeleton = True
+status_notice = ""
+status_notice_until = 0.0
 
 # DIP processing preview
 show_dip_preview = False
 
 # App Interaction Mode: 'WRITE' or 'READ'
-app_mode = 'WRITE'
+app_mode = "WRITE"
 
 browser_open = False
 current_dir = os.path.expanduser("~")
 dir_items = []
 browser_scroll_idx = 0
-dwell_target = None
-dwell_start_time = 0.0
-DWELL_CLICK_SECONDS = 0.65
+browser_scroll_accum = 0.0
+BROWSER_TOGGLE_COOLDOWN = 0.6
+last_browser_toggle_time = 0.0
 
-# Velocity-Adaptive Drawing & Shape States
+# Immediate Gesture Selection State (index finger in file browser, two fingers on toolbar/PDF)
+last_triggered_target = None
+last_triggered_time = 0.0
+TARGET_RETRIGGER_COOLDOWN = 0.35
+armed_target = None
+
+# Velocity-Adaptive Drawing & Cursor States
 prev_x, prev_y = None, None
 mid_x, mid_y = None, None
 smooth_x, smooth_y = None, None
-MIN_SMOOTHING = 0.25   # High stability for slow/precise writing
-MAX_SMOOTHING = 0.94   # Near-zero lag for fast hand movements
+cursor_x, cursor_y = None, None
+MIN_SMOOTHING = 0.25
+MAX_SMOOTHING = 0.94
 SPEED_LOW_PX = 5.0
 SPEED_HIGH_PX = 38.0
 
+# Palm Erasing State
+palm_erasing_active = False
+palm_erase_x, palm_erase_y = None, None
+PALM_ERASE_RADIUS = 52
+
 shape_start = None
-tools = ['FREE', 'LINE', 'RECT', 'CIRCLE', 'CLEAR', 'OPEN PDF']
-current_tool = 'FREE'
+tools = ["UNDO", "REDO", "FREE", "LINE", "RECT", "CIRCLE", "CLEAR", "OPEN PDF"]
+current_tool = "FREE"
 
 colors = {
-    'RED': (0, 0, 255),
-    'YELLOW': (0, 255, 255),
-    'BLUE': (255, 100, 0),
-    'GREEN': (0, 220, 0),
+    "RED": (0, 0, 255),
+    "YELLOW": (0, 255, 255),
+    "BLUE": (255, 100, 0),
+    "GREEN": (0, 220, 0),
 }
 color_names = list(colors.keys())
-current_color = colors['RED']
+current_color = colors["RED"]
 
 # Mouse Cursor State
 mouse_x, mouse_y = None, None
@@ -93,25 +246,44 @@ mouse_panning = False
 mouse_prev_x, mouse_prev_y = None, None
 mouse_shape_start = None
 
-# Index Finger Flick Scroll & Palm Tracking
-palm_x_history = []
-prev_palm_pos = None
-base_tip_offset_y = None
-flick_state = "NEUTRAL"
-flick_state_time = 0.0
-last_scroll_dir = "NONE"
-scroll_feedback_until = 0.0
-prev_touch_x, prev_touch_y = None, None
-last_ui_action_time = 0.0
-PAGE_TURN_COOLDOWN = 0.9
+# Touchpad Scroll State
+prev_touch_y = None
+SCROLL_GAIN = 2.2
+SCROLL_DEADZONE_PX = 3.0
+
+
+def set_notice(msg, duration=2.5):
+    global status_notice, status_notice_until
+    status_notice = msg
+    status_notice_until = time.time() + duration
+    print(msg)
+
+
+def switch_camera(next_idx=None):
+    global cap, active_cam_idx, frame
+    start_from = ((active_cam_idx + 1) % MAX_CAMERA_SCAN) if next_idx is None else next_idx
+    order = [(start_from + offset) % MAX_CAMERA_SCAN for offset in range(MAX_CAMERA_SCAN)]
+    for idx in order:
+        if idx == active_cam_idx and next_idx is None:
+            continue
+        candidate_cap = cv2.VideoCapture(idx)
+        if not candidate_cap.isOpened():
+            candidate_cap.release()
+            continue
+        candidate_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        candidate_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        ok, test_frame = candidate_cap.read()
+        if ok and test_frame is not None and test_frame.size > 0:
+            cap.release()
+            cap = candidate_cap
+            active_cam_idx = idx
+            frame = test_frame
+            return True
+        candidate_cap.release()
+    return False
 
 
 def adaptive_smooth_point(raw_x, raw_y, cur_smooth_x, cur_smooth_y):
-    """
-    Dynamically scales smoothing factor based on hand velocity:
-    - Slow hand -> low alpha (smooths out micro-jitter)
-    - Fast hand -> high alpha up to 0.94 (follows rapid strokes immediately without lag)
-    """
     if cur_smooth_x is None or cur_smooth_y is None:
         return float(raw_x), float(raw_y), 0.0
 
@@ -124,18 +296,24 @@ def adaptive_smooth_point(raw_x, raw_y, cur_smooth_x, cur_smooth_y):
     return nx, ny, dist
 
 
+def smooth_selection_cursor(raw_x, raw_y):
+    global cursor_x, cursor_y
+    if cursor_x is None or cursor_y is None:
+        cursor_x, cursor_y = float(raw_x), float(raw_y)
+    else:
+        alpha = 0.65
+        cursor_x = alpha * raw_x + (1.0 - alpha) * cursor_x
+        cursor_y = alpha * raw_y + (1.0 - alpha) * cursor_y
+    return cursor_x, cursor_y
+
+
 def draw_smooth_stroke(canvas, p0, p1, p2, color, thickness=5):
-    """
-    Draws a continuous quadratic Bezier curve across (p0 -> p1 -> p2) so fast hand
-    strokes remain fluid and rounded rather than choppy straight segments.
-    """
     if p0 is None or p1 is None:
         return
     if p2 is None:
         cv2.line(canvas, (int(p0[0]), int(p0[1])), (int(p1[0]), int(p1[1])), color, thickness, cv2.LINE_AA)
         return
 
-    # Midpoints for C1-continuous quadratic spline
     m1 = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
     m2 = ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
 
@@ -151,125 +329,223 @@ def draw_smooth_stroke(canvas, p0, p1, p2, color, thickness=5):
         cur_pt = (int(round(bx)), int(round(by)))
         cv2.line(canvas, prev_pt, cur_pt, color, thickness, cv2.LINE_AA)
         prev_pt = cur_pt
-        
-#for redo undo
+
+
+def get_palm_center(lmList):
+    palm_ids = [0, 5, 9, 13, 17]
+    px = sum(lmList[i][1] for i in palm_ids) / len(palm_ids)
+    py = sum(lmList[i][2] for i in palm_ids) / len(palm_ids)
+    return px, py
+
+
+def erase_with_palm(canvas, prev_pt, cur_pt, radius=PALM_ERASE_RADIUS):
+    if canvas is None or cur_pt is None:
+        return
+    cx, cy = int(round(cur_pt[0])), int(round(cur_pt[1]))
+    if prev_pt is not None:
+        px, py = int(round(prev_pt[0])), int(round(prev_pt[1]))
+        cv2.line(canvas, (px, py), (cx, cy), (0, 0, 0), radius * 2)
+    cv2.circle(canvas, (cx, cy), radius, (0, 0, 0), -1)
+
+
+def reset_palm_erase():
+    global palm_erasing_active, palm_erase_x, palm_erase_y
+    palm_erasing_active = False
+    palm_erase_x, palm_erase_y = None, None
+
+
 def save_undo_state(page_idx):
     undo_stacks.setdefault(page_idx, [])
     redo_stacks.setdefault(page_idx, [])
-
     undo_stacks[page_idx].append(page_canvases[page_idx].copy())
-
     if len(undo_stacks[page_idx]) > MAX_HISTORY:
         undo_stacks[page_idx].pop(0)
-
     redo_stacks[page_idx].clear()
 
 
 def undo_action(page_idx):
     if undo_stacks.get(page_idx):
-        redo_stacks.setdefault(page_idx, []).append(
-            page_canvases[page_idx].copy()
-        )
+        redo_stacks.setdefault(page_idx, []).append(page_canvases[page_idx].copy())
         page_canvases[page_idx] = undo_stacks[page_idx].pop()
 
 
 def redo_action(page_idx):
     if redo_stacks.get(page_idx):
-        undo_stacks.setdefault(page_idx, []).append(
-            page_canvases[page_idx].copy()
-        )
+        undo_stacks.setdefault(page_idx, []).append(page_canvases[page_idx].copy())
         page_canvases[page_idx] = redo_stacks[page_idx].pop()
 
 
+def clear_page_canvas(page_idx):
+    canvas = page_canvases.get(page_idx)
+    if canvas is not None and np.any(canvas):
+        save_undo_state(page_idx)
+        page_canvases[page_idx] = np.zeros((h, w, 3), dtype=np.uint8)
+    reset_stroke_history()
+    reset_palm_erase()
+
+
 def refresh_directory(path):
-    items = [(".. (Parent Folder)", os.path.dirname(path), "DIR")]
+    parent = os.path.dirname(path)
+    items = [(".. (Parent Folder)", parent if parent else path, "DIR")]
+    dirs = []
+    pdfs = []
     try:
-        entries = sorted(os.listdir(path), key=lambda s: s.lower())
-        for name in entries:
-            if name.startswith('.'):
-                continue
-            full = os.path.join(path, name)
-            if os.path.isdir(full):
-                items.append((f"[DIR] {name}", full, "DIR"))
-        for name in entries:
-            full = os.path.join(path, name)
-            if os.path.isfile(full) and name.lower().endswith(".pdf"):
-                items.append((f"[PDF] {name}", full, "PDF"))
+        with os.scandir(path) as it:
+            for entry in it:
+                name = entry.name
+                if not name or name.startswith("."):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append((f"[DIR] {name}", entry.path, "DIR"))
+                    elif entry.is_file(follow_symlinks=False) and name.lower().endswith(".pdf"):
+                        pdfs.append((f"[PDF] {name}", entry.path, "PDF"))
+                except OSError:
+                    continue
     except PermissionError:
-        pass
+        set_notice(f"Permission denied: {path}")
+    except OSError as e:
+        set_notice(f"Folder error: {e}")
+
+    dirs.sort(key=lambda x: x[0].lower())
+    pdfs.sort(key=lambda x: x[0].lower())
+    items.extend(dirs)
+    items.extend(pdfs)
     return items
 
 
 dir_items = refresh_directory(current_dir)
 
 
-def load_pdf_file(path):
-    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir, app_mode, undo_stacks, redo_stacks
-    pdf_doc = pymupdf.open(path)
-    total_pages = len(pdf_doc)
-    current_page = 0
-    page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
-    undo_stacks = {0: []}
-    redo_stacks = {0: []}
-    pdf_scroll_y = 0
-    last_scroll_dir = "NONE"
-    app_mode = 'READ'
-    pdf_full_img = render_pdf_page_highres(0)
+def reset_selection_state():
+    global armed_target, last_triggered_target, last_triggered_time, browser_scroll_accum
+    armed_target = None
+    last_triggered_target = None
+    last_triggered_time = 0.0
+    browser_scroll_accum = 0.0
 
 
-def close_pdf_file():
-    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_scroll_y, last_scroll_dir, undo_stacks, redo_stacks
-    if pdf_doc is not None:
-        pdf_doc.close()
-    pdf_doc = None
-    total_pages = 0
-    current_page = 0
-    page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
-    undo_stacks = {0: []}
-    redo_stacks = {0: []}
-    pdf_full_img = None
-    pdf_scroll_y = 0
-    last_scroll_dir = "NONE"
+def open_directory_in_browser(new_path):
+    global current_dir, dir_items, browser_scroll_idx
+    if new_path and os.path.isdir(new_path):
+        current_dir = os.path.abspath(new_path)
+    dir_items = refresh_directory(current_dir)
+    browser_scroll_idx = 0
+    reset_selection_state()
 
 
-def scroll_pdf_by(delta_px):
-    global pdf_scroll_y
-    if pdf_doc is None or pdf_full_img is None:
-        return
-    max_scroll = max(0, pdf_full_img.shape[0] - (h - 115))
-    pdf_scroll_y = max(0, min(max_scroll, pdf_scroll_y + delta_px))
-
-
-def change_pdf_page(delta):
-    global current_page, pdf_full_img, pdf_scroll_y, last_scroll_dir
-    if pdf_doc is None:
-        return
-    new_page = current_page + delta
-    if 0 <= new_page < total_pages:
-        current_page = new_page
-        page_canvases.setdefault(current_page, np.zeros((h, w, 3), dtype=np.uint8))
-        undo_stacks.setdefault(current_page, [])
-        redo_stacks.setdefault(current_page, [])
-        pdf_full_img = render_pdf_page_highres(current_page)
-        pdf_scroll_y = 0
-        last_scroll_dir = "NONE"
-
-
-def render_pdf_page_highres(page_idx):
-    if pdf_doc is None:
+def render_pdf_page_highres(page_idx, doc=None):
+    target_doc = doc if doc is not None else pdf_doc
+    if target_doc is None:
         return None
-    page = pdf_doc[page_idx]
-    pix = page.get_pixmap(dpi=150)
+    if doc is None and page_idx in pdf_page_cache:
+        return pdf_page_cache[page_idx]
+
+    page = target_doc[page_idx]
+    target_w = max(1, w - 80)
+    page_w = max(1.0, float(page.rect.width))
+    zoom = min(1.5, max(0.5, (target_w / page_w) * (100.0 / 72.0)))
+    mat = pymupdf.Matrix(zoom, zoom)
+    pix = page.get_pixmap(matrix=mat, alpha=False)
+
     img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     if pix.n == 4:
         img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGR)
     else:
         img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
 
-    target_w = w - 80
-    scale = target_w / img.shape[1]
-    new_h = int(img.shape[0] * scale)
-    return cv2.resize(img, (target_w, new_h), interpolation=cv2.INTER_AREA)
+    if img.shape[1] != target_w:
+        scale = target_w / max(1, img.shape[1])
+        new_h = max(1, int(img.shape[0] * scale))
+        img = cv2.resize(img, (target_w, new_h), interpolation=cv2.INTER_AREA)
+
+    if doc is None:
+        pdf_page_cache[page_idx] = img
+    return img
+
+
+def load_pdf_file(path):
+    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_page_cache, pdf_scroll_y, app_mode, undo_stacks, redo_stacks, browser_open
+    try:
+        doc = pymupdf.open(path)
+        if doc.is_encrypted and not doc.authenticate(""):
+            doc.close()
+            set_notice("PDF is password-protected and cannot be opened.")
+            return False
+        if len(doc) == 0:
+            doc.close()
+            set_notice("PDF has 0 pages.")
+            return False
+        first_page_img = render_pdf_page_highres(0, doc=doc)
+    except Exception as e:
+        set_notice(f"Failed to open PDF: {e}")
+        return False
+
+    if pdf_doc is not None:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+
+    pdf_doc = doc
+    total_pages = len(pdf_doc)
+    current_page = 0
+    page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
+    undo_stacks = {0: []}
+    redo_stacks = {0: []}
+    pdf_page_cache = {0: first_page_img}
+    pdf_scroll_y = 0.0
+    app_mode = "READ"
+    browser_open = False
+    pdf_full_img = first_page_img
+    reset_selection_state()
+    set_notice(f"Opened PDF ({total_pages} pages)")
+    return True
+
+
+def close_pdf_file():
+    global pdf_doc, total_pages, current_page, page_canvases, pdf_full_img, pdf_page_cache, pdf_scroll_y, undo_stacks, redo_stacks
+    if pdf_doc is not None:
+        try:
+            pdf_doc.close()
+        except Exception:
+            pass
+    pdf_doc = None
+    total_pages = 0
+    current_page = 0
+    page_canvases = {0: np.zeros((h, w, 3), dtype=np.uint8)}
+    undo_stacks = {0: []}
+    redo_stacks = {0: []}
+    pdf_page_cache = {}
+    pdf_full_img = None
+    pdf_scroll_y = 0.0
+
+
+def scroll_pdf_by(delta_px):
+    global pdf_scroll_y
+    if pdf_doc is None or pdf_full_img is None:
+        return
+    max_scroll = max(0.0, float(pdf_full_img.shape[0] - (h - 115)))
+    pdf_scroll_y = max(0.0, min(max_scroll, pdf_scroll_y + float(delta_px)))
+
+
+def change_pdf_page(delta):
+    global current_page, pdf_full_img, pdf_scroll_y
+    if pdf_doc is None:
+        return
+    new_page = current_page + delta
+    if 0 <= new_page < total_pages:
+        try:
+            rendered = render_pdf_page_highres(new_page)
+        except Exception as e:
+            set_notice(f"Page render error: {e}")
+            return
+        current_page = new_page
+        page_canvases.setdefault(current_page, np.zeros((h, w, 3), dtype=np.uint8))
+        undo_stacks.setdefault(current_page, [])
+        redo_stacks.setdefault(current_page, [])
+        pdf_full_img = rendered
+        pdf_scroll_y = 0.0
 
 
 def compose_pdf_viewport():
@@ -280,7 +556,7 @@ def compose_pdf_viewport():
     view_h = h - 115
     img_h, img_w, _ = pdf_full_img.shape
     max_scroll = max(0, img_h - view_h)
-    clamped_scroll = max(0, min(pdf_scroll_y, max_scroll))
+    clamped_scroll = int(max(0, min(round(pdf_scroll_y), max_scroll)))
 
     slice_h = min(view_h, img_h - clamped_scroll)
     y_dest = view_top + (view_h - slice_h) // 2
@@ -288,18 +564,10 @@ def compose_pdf_viewport():
     return bg
 
 
-def get_finger_states(landmarks):
-    index_up = landmarks[8].y < landmarks[6].y
-    middle_up = landmarks[12].y < landmarks[10].y
-    ring_up = landmarks[16].y < landmarks[14].y
-    pinky_up = landmarks[20].y < landmarks[18].y
-    return index_up, middle_up, ring_up, pinky_up
-
-
-def get_index_joint_angle(landmarks):
-    a = np.array([landmarks[5].x, landmarks[5].y])
-    b = np.array([landmarks[6].x, landmarks[6].y])
-    c = np.array([landmarks[8].x, landmarks[8].y])
+def get_index_joint_angle(lmList):
+    a = np.array([lmList[5][1], lmList[5][2]], dtype=float)
+    b = np.array([lmList[6][1], lmList[6][2]], dtype=float)
+    c = np.array([lmList[8][1], lmList[8][2]], dtype=float)
     ba = a - b
     bc = c - b
     norm_prod = np.linalg.norm(ba) * np.linalg.norm(bc)
@@ -309,34 +577,11 @@ def get_index_joint_angle(landmarks):
     return float(np.degrees(np.arccos(cos_angle)))
 
 
-def get_index_vertical_reach(landmarks):
-    palm_len = math.dist((landmarks[0].x, landmarks[0].y), (landmarks[9].x, landmarks[9].y))
+def get_index_vertical_reach(lmList):
+    palm_len = math.hypot(lmList[0][1] - lmList[9][1], lmList[0][2] - lmList[9][2])
     if palm_len < 1e-5:
         return 0.75
-    return (landmarks[5].y - landmarks[8].y) / palm_len
-
-
-def is_palm_shaking(palm_x, now):
-    global palm_x_history
-    palm_x_history.append((now, palm_x))
-    palm_x_history = [p for p in palm_x_history if now - p[0] < 0.65]
-    if len(palm_x_history) < 6:
-        return False
-
-    xs = [p[1] for p in palm_x_history]
-    if (max(xs) - min(xs)) < 0.065:
-        return False
-
-    reversals = 0
-    last_dir = 0
-    for i in range(1, len(xs)):
-        diff = xs[i] - xs[i - 1]
-        if abs(diff) > 0.012:
-            cur_dir = 1 if diff > 0 else -1
-            if last_dir != 0 and cur_dir != last_dir:
-                reversals += 1
-            last_dir = cur_dir
-    return reversals >= 2
+    return (lmList[5][2] - lmList[8][2]) / palm_len
 
 
 def commit_shape(canvas, tool, start_pt, end_pt, color, thickness=4):
@@ -344,11 +589,11 @@ def commit_shape(canvas, tool, start_pt, end_pt, color, thickness=4):
         return
     sp = (int(start_pt[0]), int(start_pt[1]))
     ep = (int(end_pt[0]), int(end_pt[1]))
-    if tool == 'LINE':
+    if tool == "LINE":
         cv2.line(canvas, sp, ep, color, thickness, cv2.LINE_AA)
-    elif tool == 'RECT':
+    elif tool == "RECT":
         cv2.rectangle(canvas, sp, ep, color, thickness, cv2.LINE_AA)
-    elif tool == 'CIRCLE':
+    elif tool == "CIRCLE":
         radius = int(math.dist(sp, ep))
         cv2.circle(canvas, sp, radius, color, thickness, cv2.LINE_AA)
 
@@ -359,50 +604,123 @@ def reset_stroke_history():
     mid_x, mid_y = None, None
 
 
+def reset_touchpad_tracking():
+    global prev_touch_y, browser_scroll_accum
+    prev_touch_y = None
+    browser_scroll_accum = 0.0
+
+
+def reset_air_selection():
+    global armed_target, cursor_x, cursor_y
+    armed_target = None
+    cursor_x, cursor_y = None, None
+
+
 def get_active_tools():
     active = list(tools)
     if pdf_doc is not None:
-        active.append('CLOSE PDF')
+        active.append("CLOSE PDF")
     return active
 
 
-def handle_toolbar_click(x, y):
-    global current_color, app_mode, browser_open, dir_items, current_tool
-    if not (12 <= y <= 60):
-        return False
-
-    box_w, gap = 64, 6
+def get_toolbar_layout():
+    box_w, box_h, gap = 64, 48, 6
+    color_boxes = []
     for i, name in enumerate(color_names):
         x1 = 12 + i * (box_w + gap)
-        if x1 <= x <= x1 + box_w:
-            current_color = colors[name]
-            app_mode = 'WRITE'
-            return True
+        color_boxes.append((name, x1, 12, x1 + box_w, 12 + box_h))
 
     mode_x1 = 12 + len(color_names) * (box_w + gap) + 10
     mode_x2 = mode_x1 + 128
-    if mode_x1 <= x <= mode_x2:
-        app_mode = 'READ' if app_mode == 'WRITE' else 'WRITE'
-        return True
+    mode_box = (mode_x1, 12, mode_x2, 60)
 
     active_tools = get_active_tools()
-    tool_w = 88
+    tool_w = 82
     start_x = w - (len(active_tools) * (tool_w + gap)) - 12
+    tool_boxes = []
     for i, tool in enumerate(active_tools):
         x1 = start_x + i * (tool_w + gap)
-        if x1 <= x <= x1 + tool_w:
-            if tool == 'CLEAR':
-                if app_mode == 'WRITE':
-                    page_canvases[current_page] = np.zeros((h, w, 3), dtype=np.uint8)
-            elif tool == 'OPEN PDF':
-                browser_open = not browser_open
-                if browser_open:
-                    dir_items = refresh_directory(current_dir)
-            elif tool == 'CLOSE PDF':
-                close_pdf_file()
-            else:
-                current_tool = tool
-                app_mode = 'WRITE'
+        tool_boxes.append((tool, x1, 12, x1 + tool_w, 12 + box_h))
+
+    return color_boxes, mode_box, tool_boxes
+
+
+def activate_toolbar_item(kind, value):
+    global current_color, app_mode, browser_open, current_tool, last_browser_toggle_time
+    now = time.time()
+    if kind == "COLOR":
+        current_color = colors[value]
+        app_mode = "WRITE"
+    elif kind == "MODE":
+        app_mode = "READ" if app_mode == "WRITE" else "WRITE"
+    elif kind == "TOOL":
+        if value == "UNDO":
+            undo_action(current_page)
+        elif value == "REDO":
+            redo_action(current_page)
+        elif value == "CLEAR":
+            clear_page_canvas(current_page)
+        elif value == "OPEN PDF":
+            if (now - last_browser_toggle_time) >= BROWSER_TOGGLE_COOLDOWN:
+                last_browser_toggle_time = now
+                if not browser_open:
+                    browser_open = True
+                    open_directory_in_browser(current_dir)
+                else:
+                    browser_open = False
+                    reset_selection_state()
+        elif value == "CLOSE PDF":
+            close_pdf_file()
+        else:
+            current_tool = value
+            app_mode = "WRITE"
+
+
+def activate_side_control(action_name):
+    if action_name == "UP":
+        scroll_pdf_by(-SCROLL_STEP_PX)
+    elif action_name == "DOWN":
+        scroll_pdf_by(SCROLL_STEP_PX)
+    elif action_name == "PREV":
+        change_pdf_page(-1)
+    elif action_name == "NEXT":
+        change_pdf_page(1)
+
+
+def try_immediate_trigger(target_id, action, now):
+    global armed_target, last_triggered_target, last_triggered_time
+    if armed_target == target_id:
+        return False
+    if target_id == last_triggered_target and (now - last_triggered_time) < TARGET_RETRIGGER_COOLDOWN:
+        armed_target = target_id
+        return False
+
+    armed_target = target_id
+    last_triggered_target = target_id
+    last_triggered_time = now
+    action()
+    return True
+
+
+def handle_toolbar_click(x, y):
+    if not (12 <= y <= 60):
+        return False
+
+    color_boxes, mode_box, tool_boxes = get_toolbar_layout()
+
+    for name, x1, y1, x2, y2 in color_boxes:
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            activate_toolbar_item("COLOR", name)
+            return True
+
+    mx1, my1, mx2, my2 = mode_box
+    if mx1 <= x <= mx2 and my1 <= y <= my2:
+        activate_toolbar_item("MODE", None)
+        return True
+
+    for tool, x1, y1, x2, y2 in tool_boxes:
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            activate_toolbar_item("TOOL", tool)
             return True
 
     return True
@@ -414,29 +732,22 @@ def handle_pdf_side_controls(x, y):
     bx1, bx2 = w - 75, w - 12
     if not (bx1 <= x <= bx2):
         return False
-    if 90 <= y <= 140:
-        scroll_pdf_by(-SCROLL_STEP_PX)
-        return True
-    if 150 <= y <= 200:
-        scroll_pdf_by(SCROLL_STEP_PX)
-        return True
-    if 215 <= y <= 265:
-        change_pdf_page(-1)
-        return True
-    if 275 <= y <= 325:
-        change_pdf_page(1)
-        return True
+    for by1, by2, lbl in [(90, 140, "UP"), (150, 200, "DOWN"), (215, 265, "PREV"), (275, 325, "NEXT")]:
+        if by1 <= y <= by2:
+            activate_side_control(lbl)
+            return True
     return False
 
 
 def handle_browser_mouse_click(x, y):
-    global browser_open, current_dir, dir_items, browser_scroll_idx
+    global browser_open
     panel_x1, panel_y1 = 140, 95
     panel_x2, panel_y2 = w - 140, h - 55
 
     close_rect = (panel_x2 - 120, panel_y1 + 10, panel_x2 - 20, panel_y1 + 45)
     if close_rect[0] <= x <= close_rect[2] and close_rect[1] <= y <= close_rect[3]:
         browser_open = False
+        reset_selection_state()
         return True
 
     row_h = 46
@@ -453,12 +764,9 @@ def handle_browser_mouse_click(x, y):
         if rx1 <= x <= rx2 and ry1 <= y <= ry2:
             _, full_path, kind = dir_items[item_idx]
             if kind == "DIR":
-                current_dir = full_path
-                dir_items = refresh_directory(current_dir)
-                browser_scroll_idx = 0
+                open_directory_in_browser(full_path)
             elif kind == "PDF":
                 load_pdf_file(full_path)
-                browser_open = False
             return True
     return False
 
@@ -479,16 +787,16 @@ def mouse_callback(event, x, y, flags, param):
         if handle_pdf_side_controls(x, y):
             return
 
-        if app_mode == 'READ' and pdf_doc is not None:
+        if app_mode == "READ" and pdf_doc is not None:
             mouse_panning = True
             mouse_prev_x, mouse_prev_y = x, y
             return
 
-        if app_mode == 'WRITE':
+        if app_mode == "WRITE":
             save_undo_state(current_page)
             mouse_down = True
             mouse_prev_x, mouse_prev_y = x, y
-            if current_tool in ('LINE', 'RECT', 'CIRCLE'):
+            if current_tool in ("LINE", "RECT", "CIRCLE"):
                 mouse_shape_start = (x, y)
 
     elif event == cv2.EVENT_MBUTTONDOWN:
@@ -499,18 +807,24 @@ def mouse_callback(event, x, y, flags, param):
     elif event == cv2.EVENT_MOUSEMOVE:
         if mouse_panning and mouse_prev_y is not None:
             dy = y - mouse_prev_y
-            scroll_pdf_by(-dy)
+            scroll_pdf_by(-dy * 1.4)
             mouse_prev_x, mouse_prev_y = x, y
-        elif mouse_down and app_mode == 'WRITE' and not browser_open and y > 72:
-            if current_tool == 'FREE':
+        elif mouse_down and app_mode == "WRITE" and not browser_open and y > 72:
+            if current_tool == "FREE":
                 if mouse_prev_x is not None and mouse_prev_y is not None:
-                    cv2.line(page_canvases[current_page], (mouse_prev_x, mouse_prev_y), (x, y),
-                             current_color, 5, cv2.LINE_AA)
+                    cv2.line(
+                        page_canvases[current_page],
+                        (mouse_prev_x, mouse_prev_y),
+                        (x, y),
+                        current_color,
+                        5,
+                        cv2.LINE_AA,
+                    )
                 mouse_prev_x, mouse_prev_y = x, y
 
     elif event in (cv2.EVENT_LBUTTONUP, cv2.EVENT_MBUTTONUP):
-        if mouse_down and app_mode == 'WRITE':
-            if current_tool in ('LINE', 'RECT', 'CIRCLE') and mouse_shape_start is not None:
+        if mouse_down and app_mode == "WRITE":
+            if current_tool in ("LINE", "RECT", "CIRCLE") and mouse_shape_start is not None:
                 commit_shape(page_canvases[current_page], current_tool, mouse_shape_start, (x, y), current_color)
         mouse_down = False
         mouse_panning = False
@@ -529,7 +843,7 @@ def mouse_callback(event, x, y, flags, param):
         if browser_open:
             browser_scroll_idx = max(0, browser_scroll_idx + step)
         elif pdf_doc is not None:
-            scroll_pdf_by(step * 90)
+            scroll_pdf_by(step * 110)
 
 
 WINDOW_NAME = "Air Whiteboard & PDF Touchpad"
@@ -537,59 +851,132 @@ cv2.namedWindow(WINDOW_NAME)
 cv2.setMouseCallback(WINDOW_NAME, mouse_callback)
 
 
+def get_active_selection_pt():
+    if cursor_x is not None and cursor_y is not None:
+        return cursor_x, cursor_y
+    if mouse_x is not None and mouse_y is not None:
+        return float(mouse_x), float(mouse_y)
+    return None, None
+
+
 def is_hovered(x1, y1, x2, y2):
-    if mouse_x is not None and x1 <= mouse_x <= x2 and y1 <= mouse_y <= y2:
-        return True
-    if smooth_x is not None and x1 <= smooth_x <= x2 and y1 <= smooth_y <= y2:
-        return True
-    return False
+    sx, sy = get_active_selection_pt()
+    return sx is not None and x1 <= sx <= x2 and y1 <= sy <= y2
+
+
+def process_air_selection(img, sel_x, sel_y, now, is_two_finger_choosing):
+    global armed_target
+
+    if not is_two_finger_choosing or sel_x is None or sel_y is None:
+        armed_target = None
+        return False
+
+    hit_id = None
+    hit_rect = None
+    hit_action = None
+
+    color_boxes, mode_box, tool_boxes = get_toolbar_layout()
+    for name, x1, y1, x2, y2 in color_boxes:
+        if x1 <= sel_x <= x2 and y1 <= sel_y <= y2:
+            hit_id = f"COLOR_{name}"
+            hit_rect = (x1, y1, x2, y2)
+            hit_action = lambda n=name: activate_toolbar_item("COLOR", n)
+            break
+
+    if hit_id is None:
+        mx1, my1, mx2, my2 = mode_box
+        if mx1 <= sel_x <= mx2 and my1 <= sel_y <= my2:
+            hit_id = "MODE_TOGGLE"
+            hit_rect = (mx1, my1, mx2, my2)
+            hit_action = lambda: activate_toolbar_item("MODE", None)
+
+    if hit_id is None:
+        for tool, x1, y1, x2, y2 in tool_boxes:
+            if x1 <= sel_x <= x2 and y1 <= sel_y <= y2:
+                hit_id = f"TOOL_{tool}"
+                hit_rect = (x1, y1, x2, y2)
+                hit_action = lambda t=tool: activate_toolbar_item("TOOL", t)
+                break
+
+    if hit_id is None and pdf_doc is not None and not browser_open:
+        bx1, bx2 = w - 75, w - 12
+        if bx1 <= sel_x <= bx2:
+            for by1, by2, lbl in [(90, 140, "UP"), (150, 200, "DOWN"), (215, 265, "PREV"), (275, 325, "NEXT")]:
+                if by1 <= sel_y <= by2:
+                    hit_id = f"SIDE_{lbl}"
+                    hit_rect = (bx1, by1, bx2, by2)
+                    hit_action = lambda l=lbl: activate_side_control(l)
+                    break
+
+    if hit_id is None:
+        armed_target = None
+        return False
+
+    x1, y1, x2, y2 = hit_rect
+    triggered = try_immediate_trigger(hit_id, hit_action, now)
+    flash_col = (0, 255, 160) if triggered else (0, 255, 255)
+    cv2.rectangle(img, (x1, y1), (x2, y2), flash_col, 3)
+    return True
 
 
 def draw_toolbar(img):
     cv2.rectangle(img, (0, 0), (w, 72), (22, 22, 22), -1)
+    color_boxes, mode_box, tool_boxes = get_toolbar_layout()
 
-    box_w, box_h, gap = 64, 48, 6
-    for i, name in enumerate(color_names):
-        x1 = 12 + i * (box_w + gap)
-        y1 = 12
-        x2, y2 = x1 + box_w, y1 + box_h
+    for name, x1, y1, x2, y2 in color_boxes:
         cv2.rectangle(img, (x1, y1), (x2, y2), colors[name], -1)
-        is_sel = (colors[name] == current_color) and (app_mode == 'WRITE')
-        border_col = (0, 255, 255) if is_hovered(x1, y1, x2, y2) else (255, 255, 255)
-        cv2.rectangle(img, (x1, y1), (x2, y2), border_col, 3 if (is_sel or is_hovered(x1, y1, x2, y2)) else 1)
-        txt_col = (0, 0, 0) if name == 'YELLOW' else (255, 255, 255)
+        is_sel = (colors[name] == current_color) and (app_mode == "WRITE")
+        hov = is_hovered(x1, y1, x2, y2)
+        border_col = (0, 255, 255) if hov else (255, 255, 255)
+        cv2.rectangle(img, (x1, y1), (x2, y2), border_col, 3 if (is_sel or hov) else 1)
+        txt_col = (0, 0, 0) if name == "YELLOW" else (255, 255, 255)
         cv2.putText(img, name, (x1 + 6, y1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, txt_col, 2)
 
-    mode_x1 = 12 + len(color_names) * (box_w + gap) + 10
-    mode_x2 = mode_x1 + 128
-    mode_col = (0, 150, 255) if app_mode == 'READ' else (200, 90, 0)
-    cv2.rectangle(img, (mode_x1, 12), (mode_x2, 60), mode_col, -1)
-    border_col = (0, 255, 255) if is_hovered(mode_x1, 12, mode_x2, 60) else (255, 255, 255)
-    cv2.rectangle(img, (mode_x1, 12), (mode_x2, 60), border_col, 2)
-    cv2.putText(img, f"MODE: {app_mode}", (mode_x1 + 10, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 2)
+    mx1, my1, mx2, my2 = mode_box
+    mode_col = (0, 150, 255) if app_mode == "READ" else (200, 90, 0)
+    cv2.rectangle(img, (mx1, my1), (mx2, my2), mode_col, -1)
+    hov_m = is_hovered(mx1, my1, mx2, my2)
+    cv2.rectangle(img, (mx1, my1), (mx2, my2), (0, 255, 255) if hov_m else (255, 255, 255), 2)
+    cv2.putText(img, f"MODE: {app_mode}", (mx1 + 10, my1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 2)
 
-    active_tools = get_active_tools()
-    tool_w = 88
-    start_x = w - (len(active_tools) * (tool_w + gap)) - 12
-    for i, tool in enumerate(active_tools):
-        x1 = start_x + i * (tool_w + gap)
-        y1 = 12
-        x2, y2 = x1 + tool_w, y1 + box_h
-        if tool == 'OPEN PDF':
+    can_undo = bool(undo_stacks.get(current_page))
+    can_redo = bool(redo_stacks.get(current_page))
+    has_ink = bool(np.any(page_canvases.get(current_page)))
+
+    for tool, x1, y1, x2, y2 in tool_boxes:
+        hov = is_hovered(x1, y1, x2, y2)
+        if tool == "OPEN PDF":
             bg_col = (0, 165, 110) if not browser_open else (0, 100, 220)
-        elif tool == 'CLOSE PDF':
+        elif tool == "CLOSE PDF":
             bg_col = (40, 40, 190)
+        elif tool == "UNDO":
+            bg_col = (85, 70, 35) if can_undo else (38, 38, 42)
+        elif tool == "REDO":
+            bg_col = (85, 70, 35) if can_redo else (38, 38, 42)
+        elif tool == "CLEAR":
+            bg_col = (55, 55, 130) if has_ink else (38, 38, 42)
         else:
-            is_active = (tool == current_tool) and (app_mode == 'WRITE')
+            is_active = (tool == current_tool) and (app_mode == "WRITE")
             bg_col = (0, 140, 255) if is_active else (58, 58, 58)
+
         cv2.rectangle(img, (x1, y1), (x2, y2), bg_col, -1)
-        border_col = (0, 255, 255) if is_hovered(x1, y1, x2, y2) else (220, 220, 220)
-        cv2.rectangle(img, (x1, y1), (x2, y2), border_col, 2 if is_hovered(x1, y1, x2, y2) else 1)
-        cv2.putText(img, tool, (x1 + 6, y1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 2)
+        border_col = (0, 255, 255) if hov else (220, 220, 220)
+        cv2.rectangle(img, (x1, y1), (x2, y2), border_col, 2 if hov else 1)
+
+        if tool == "UNDO":
+            txt_col = (255, 255, 255) if can_undo else (120, 120, 120)
+        elif tool == "REDO":
+            txt_col = (255, 255, 255) if can_redo else (120, 120, 120)
+        elif tool == "CLEAR":
+            txt_col = (255, 255, 255) if has_ink else (130, 130, 130)
+        else:
+            txt_col = (255, 255, 255)
+
+        cv2.putText(img, tool, (x1 + 8, y1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.40, txt_col, 2)
 
     if pdf_doc is not None:
         page_txt = f"Page {current_page + 1}/{total_pages}"
-        cv2.putText(img, page_txt, (mode_x2 + 16, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 200), 2)
+        cv2.putText(img, page_txt, (mx2 + 14, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 200), 2)
 
         if not browser_open:
             bx1, bx2 = w - 75, w - 12
@@ -600,14 +987,15 @@ def draw_toolbar(img):
                 (275, 325, "NEXT"),
             ]
             for by1, by2, lbl in side_btns:
-                hov = is_hovered(bx1, by1, bx2, by2)
-                cv2.rectangle(img, (bx1, by1), (bx2, by2), (80, 95, 120) if hov else (45, 48, 55), -1)
-                cv2.rectangle(img, (bx1, by1), (bx2, by2), (0, 255, 255) if hov else (180, 180, 180), 1)
+                s_hov = is_hovered(bx1, by1, bx2, by2)
+                cv2.rectangle(img, (bx1, by1), (bx2, by2), (80, 95, 120) if s_hov else (45, 48, 55), -1)
+                cv2.rectangle(img, (bx1, by1), (bx2, by2), (0, 255, 255) if s_hov else (180, 180, 180), 1)
                 cv2.putText(img, lbl, (bx1 + 10, by1 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
 
-def draw_file_browser(img, hand_x, hand_y, is_clicking, now):
-    global browser_scroll_idx, current_dir, dir_items, browser_open, dwell_target, dwell_start_time
+def draw_file_browser(img, hand_x, hand_y, is_index_choosing, now):
+    """Select folders, PDFs, or CLOSE [X] using one raised index finger."""
+    global browser_scroll_idx, browser_open, armed_target
 
     panel_x1, panel_y1 = 140, 95
     panel_x2, panel_y2 = w - 140, h - 55
@@ -615,32 +1003,51 @@ def draw_file_browser(img, hand_x, hand_y, is_clicking, now):
     cv2.rectangle(img, (panel_x1, panel_y1), (panel_x2, panel_y2), (0, 200, 255), 2)
 
     short_dir = current_dir if len(current_dir) < 62 else "..." + current_dir[-59:]
-    cv2.putText(img, f"SELECT PDF FILE: {short_dir}", (panel_x1 + 20, panel_y1 + 35),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 200), 2)
+    cv2.putText(
+        img,
+        f"SELECT PDF FILE (1 INDEX): {short_dir}",
+        (panel_x1 + 20, panel_y1 + 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (0, 255, 200),
+        2,
+    )
 
     close_rect = (panel_x2 - 120, panel_y1 + 10, panel_x2 - 20, panel_y1 + 45)
     cv2.rectangle(img, (close_rect[0], close_rect[1]), (close_rect[2], close_rect[3]), (50, 50, 180), -1)
-    cv2.putText(img, "CLOSE [X]", (close_rect[0] + 12, close_rect[1] + 24),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+    cv2.putText(
+        img,
+        "CLOSE [X]",
+        (close_rect[0] + 12, close_rect[1] + 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (255, 255, 255),
+        2,
+    )
 
     row_h = 46
     list_top = panel_y1 + 60
-    max_rows = (panel_y2 - list_top - 20) // row_h
+    max_rows = max(1, (panel_y2 - list_top - 20) // row_h)
     max_scroll = max(0, len(dir_items) - max_rows)
     browser_scroll_idx = max(0, min(browser_scroll_idx, max_scroll))
 
     hovered_item_id = None
 
-    if hand_x is not None and close_rect[0] <= hand_x <= close_rect[2] and close_rect[1] <= hand_y <= close_rect[3]:
-        hovered_item_id = "CLOSE_BTN"
-        if is_clicking:
-            if dwell_target != hovered_item_id:
-                dwell_target = hovered_item_id
-                dwell_start_time = now
-            elif now - dwell_start_time >= DWELL_CLICK_SECONDS:
+    if (
+        hand_x is not None
+        and (close_rect[0] - 8) <= hand_x <= (close_rect[2] + 8)
+        and (close_rect[1] - 6) <= hand_y <= (close_rect[3] + 6)
+    ):
+        hovered_item_id = "BROWSER_CLOSE"
+        cv2.rectangle(img, (close_rect[0], close_rect[1]), (close_rect[2], close_rect[3]), (0, 255, 255), 2)
+        if is_index_choosing:
+            def _close_browser():
+                global browser_open
                 browser_open = False
-                dwell_target = None
-                return
+                reset_selection_state()
+
+            try_immediate_trigger(hovered_item_id, _close_browser, now)
+            return
 
     for idx in range(max_rows):
         item_idx = browser_scroll_idx + idx
@@ -651,43 +1058,42 @@ def draw_file_browser(img, hand_x, hand_y, is_clicking, now):
         ry2 = ry1 + row_h - 6
         rx1, rx2 = panel_x1 + 20, panel_x2 - 20
 
-        hand_hover = (hand_x is not None and rx1 <= hand_x <= rx2 and ry1 <= hand_y <= ry2)
-        mouse_hover = (mouse_x is not None and rx1 <= mouse_x <= rx2 and ry1 <= mouse_y <= ry2)
-        row_col = (75, 85, 105) if (hand_hover or mouse_hover) else (48, 50, 58)
+        hand_hover = hand_x is not None and rx1 <= hand_x <= rx2 and (ry1 - 5) <= hand_y <= (ry2 + 5)
+        m_hover = mouse_x is not None and rx1 <= mouse_x <= rx2 and ry1 <= mouse_y <= ry2
+        row_col = (85, 100, 125) if (hand_hover or m_hover) else (48, 50, 58)
         cv2.rectangle(img, (rx1, ry1), (rx2, ry2), row_col, -1)
+        if hand_hover:
+            cv2.rectangle(img, (rx1, ry1), (rx2, ry2), (0, 255, 255), 2)
 
         text_col = (120, 220, 255) if kind == "DIR" else (140, 255, 160)
         cv2.putText(img, label[:72], (rx1 + 15, ry1 + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.55, text_col, 2)
 
         if hand_hover:
             hovered_item_id = f"ROW_{item_idx}"
-            if is_clicking:
-                if dwell_target != hovered_item_id:
-                    dwell_target = hovered_item_id
-                    dwell_start_time = now
-                else:
-                    progress = min(1.0, (now - dwell_start_time) / DWELL_CLICK_SECONDS)
-                    bar_w = int((rx2 - rx1) * progress)
-                    cv2.rectangle(img, (rx1, ry2 - 4), (rx1 + bar_w, ry2), (0, 255, 180), -1)
-                    if progress >= 1.0:
-                        dwell_target = None
-                        if kind == "DIR":
-                            current_dir = full_path
-                            dir_items = refresh_directory(current_dir)
-                            browser_scroll_idx = 0
-                        elif kind == "PDF":
-                            load_pdf_file(full_path)
-                            browser_open = False
-                        break
+            if is_index_choosing:
+                def _select_entry(p=full_path, k=kind):
+                    if k == "DIR":
+                        open_directory_in_browser(p)
+                    elif k == "PDF":
+                        load_pdf_file(p)
 
-    if hovered_item_id is None or not is_clicking:
-        dwell_target = None
+                if try_immediate_trigger(hovered_item_id, _select_entry, now):
+                    break
 
+    if hovered_item_id is None or not is_index_choosing:
+        if armed_target and armed_target.startswith(("BROWSER_", "ROW_")):
+            armed_target = None
+
+
+pTime = 0.0
 
 while cap.isOpened():
     success, frame = cap.read()
-    if not success:
+    if not success or frame is None:
         continue
+
+    if frame.shape[1] != w or frame.shape[0] != h:
+        frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
 
     frame = cv2.flip(frame, 1)
 
@@ -695,340 +1101,278 @@ while cap.isOpened():
     original_image = frame.copy()
 
     # DIP STEP 2: Grayscale Conversion
-    gray_image = cv2.cvtColor(
-        original_image, cv2.COLOR_BGR2GRAY
-    )
+    gray_image = cv2.cvtColor(original_image, cv2.COLOR_BGR2GRAY)
 
     # DIP STEP 3: Gaussian Blur
-    blurred_image = cv2.GaussianBlur(
-        gray_image, (5, 5), 0
-    )
+    blurred_image = cv2.GaussianBlur(gray_image, (5, 5), 0)
 
-    # Keep original RGB image for MediaPipe
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    # Run handDetector pipeline
+    detector.findHands(original_image, draw=False)
+    lmList = detector.findPosition(original_image, handNo=0, draw=False)
+    fingers = detector.fingersUp()
 
-    mp_image = mp.Image(
-        image_format=mp.ImageFormat.SRGB,
-        data=rgb_frame
-    )
-
-    result = detector.detect(mp_image)
     canvas = page_canvases[current_page]
     preview_layer = np.zeros_like(canvas)
     now = time.time()
-    mode = "MOUSE ACTIVE (NO HAND)"
-    single_finger_active = False
+    mode = f"CAM #{active_cam_idx} | MOUSE ACTIVE (NO HAND)"
+    two_fingers_up = False
+    index_only_posture = False
+    active_sel_x, active_sel_y = None, None
+    browser_sel_x, browser_sel_y = None, None
 
-    if mouse_down and app_mode == 'WRITE' and mouse_shape_start is not None and mouse_x is not None:
+    if mouse_down and app_mode == "WRITE" and mouse_shape_start is not None and mouse_x is not None:
         commit_shape(preview_layer, current_tool, mouse_shape_start, (mouse_x, mouse_y), current_color)
 
-    if result.hand_landmarks:
-        landmarks = result.hand_landmarks[0]
-
-        raw_x = landmarks[8].x * w
-        raw_y = landmarks[8].y * h
-
-        # Velocity-adaptive smoothing: tracks fast hand strokes instantly, smooths slow jitter
+    if len(lmList) == 21 and len(fingers) == 5:
+        raw_x = float(lmList[8][1])
+        raw_y = float(lmList[8][2])
         smooth_x, smooth_y, hand_speed_px = adaptive_smooth_point(raw_x, raw_y, smooth_x, smooth_y)
 
-        index_up, middle_up, ring_up, pinky_up = get_finger_states(landmarks)
-        joint_angle = get_index_joint_angle(landmarks)
-        vertical_reach = get_index_vertical_reach(landmarks)
-
-        wrist_pos = (landmarks[0].x, landmarks[0].y)
-        palm_speed = 0.0 if prev_palm_pos is None else math.dist(wrist_pos, prev_palm_pos)
-        prev_palm_pos = wrist_pos
+        _, index_up, middle_up, ring_up, pinky_up = [bool(f) for f in fingers]
+        joint_angle = get_index_joint_angle(lmList)
+        vertical_reach = get_index_vertical_reach(lmList)
 
         other_fingers_down = (not middle_up) and (not ring_up) and (not pinky_up)
         is_fist_punch = (not index_up) and other_fingers_down and (joint_angle < 95.0) and (vertical_reach < 0.22)
         index_only_posture = other_fingers_down and (not is_fist_punch)
         two_fingers_up = index_up and middle_up and (not ring_up) and (not pinky_up)
+        is_palm_erase = index_up and middle_up and ring_up and pinky_up
 
-        # 1. PUNCH / CLOSED FIST -> Immediately Freeze & Stop Scroll
+        # 1. PUNCH / CLOSED FIST -> Immediately Freeze & Commit Active Shape
         if is_fist_punch:
-            if last_scroll_dir == "UP":
-                mode = "PUNCH LOCK: STOPPED AT SCROLL UP"
-            elif last_scroll_dir == "DOWN":
-                mode = "PUNCH LOCK: STOPPED AT SCROLL DOWN"
-            else:
-                mode = "PUNCH LOCKED (FROZEN)"
-            palm_x_history.clear()
-            base_tip_offset_y = None
-            flick_state = "NEUTRAL"
-            prev_touch_x, prev_touch_y = None, None
+            mode = f"CAM #{active_cam_idx} | PUNCH LOCKED (FROZEN)"
+            reset_touchpad_tracking()
+            reset_air_selection()
+            reset_palm_erase()
             if shape_start is not None:
                 commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                 shape_start = None
             reset_stroke_history()
 
-        # 2. INDEX FINGER ONLY -> Index Flick Scroll (READ mode / Browser) OR Adaptive Draw (WRITE mode)
+        # 2. OPEN PALM (4 FINGERS UP) -> Palm Erasing in WRITE Mode (when browser is closed)
+        elif is_palm_erase and app_mode == "WRITE" and not browser_open:
+            reset_touchpad_tracking()
+            reset_air_selection()
+            reset_stroke_history()
+            if shape_start is not None:
+                commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
+                shape_start = None
+
+            px, py = get_palm_center(lmList)
+            if not palm_erasing_active:
+                save_undo_state(current_page)
+                palm_erasing_active = True
+                palm_erase_x, palm_erase_y = px, py
+                erase_with_palm(canvas, None, (px, py), PALM_ERASE_RADIUS)
+            else:
+                erase_with_palm(canvas, (palm_erase_x, palm_erase_y), (px, py), PALM_ERASE_RADIUS)
+                palm_erase_x, palm_erase_y = px, py
+
+            mode = f"CAM #{active_cam_idx} | PALM ERASING"
+
+        # 3. TWO FINGERS UP -> Instant Select UI / PDF Controls + Touchpad Scroll
+        elif two_fingers_up:
+            reset_stroke_history()
+            reset_palm_erase()
+            if shape_start is not None:
+                commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
+                shape_start = None
+
+            mid_touch_x = 0.5 * (lmList[8][1] + lmList[12][1])
+            mid_touch_y = 0.5 * (lmList[8][2] + lmList[12][2])
+            active_sel_x, active_sel_y = smooth_selection_cursor(mid_touch_x, mid_touch_y)
+
+            in_toolbar_zone = active_sel_y <= 72
+            in_side_zone = (
+                pdf_doc is not None
+                and not browser_open
+                and (w - 75) <= active_sel_x <= (w - 12)
+                and 90 <= active_sel_y <= 325
+            )
+
+            if in_toolbar_zone or in_side_zone:
+                mode = f"CAM #{active_cam_idx} | 2 FINGERS: INSTANT SELECT"
+                reset_touchpad_tracking()
+            elif browser_open:
+                mode = f"CAM #{active_cam_idx} | BROWSER OPEN: 1 INDEX TO CHOOSE (WHEEL TO SCROLL)"
+                reset_touchpad_tracking()
+            elif app_mode == "READ" and pdf_doc is not None:
+                mode = f"CAM #{active_cam_idx} | READ: 2 FINGERS TOUCHPAD SCROLL"
+                if prev_touch_y is not None:
+                    dy = active_sel_y - prev_touch_y
+                    if abs(dy) > SCROLL_DEADZONE_PX:
+                        scroll_pdf_by(-dy * SCROLL_GAIN)
+                prev_touch_y = active_sel_y
+            else:
+                mode = f"CAM #{active_cam_idx} | 2 FINGERS: INSTANT SELECT"
+                reset_touchpad_tracking()
+
+        # 4. INDEX FINGER ONLY -> Choose Folder/PDF in Browser, or Draw in WRITE Mode
         elif index_only_posture:
-            single_finger_active = (joint_angle > 140.0)
-            palm_x_history.clear()
-            prev_touch_x, prev_touch_y = None, None
-
-            if flick_state != "NEUTRAL" and (now - flick_state_time) > 1.4:
-                flick_state = "NEUTRAL"
-
-            if flick_state == "NEUTRAL" and 148.0 <= joint_angle <= 172.0:
-                if base_tip_offset_y is None:
-                    base_tip_offset_y = vertical_reach
-                else:
-                    base_tip_offset_y = 0.97 * base_tip_offset_y + 0.03 * vertical_reach
-
-            if base_tip_offset_y is None:
-                base_tip_offset_y = vertical_reach
-
-            reach_delta = vertical_reach - base_tip_offset_y
-
-            if palm_speed < 0.035:
-                if flick_state == "NEUTRAL":
-                    if joint_angle < 136.0 or reach_delta < -0.14:
-                        flick_state = "FLICKED_DOWN"
-                        flick_state_time = now
-                    elif reach_delta > 0.10:
-                        flick_state = "FLICKED_UP"
-                        flick_state_time = now
-
-                elif flick_state == "FLICKED_DOWN":
-                    if joint_angle >= 148.0 and reach_delta >= -0.07:
-                        flick_state = "NEUTRAL"
-                        if browser_open:
-                            browser_scroll_idx += 1
-                            last_scroll_dir = "DOWN"
-                            scroll_feedback_until = now + 0.85
-                        elif pdf_doc is not None and app_mode == 'READ':
-                            scroll_pdf_by(SCROLL_STEP_PX)
-                            last_scroll_dir = "DOWN"
-                            scroll_feedback_until = now + 0.85
-
-                elif flick_state == "FLICKED_UP":
-                    if reach_delta <= 0.045:
-                        flick_state = "NEUTRAL"
-                        if browser_open:
-                            browser_scroll_idx = max(0, browser_scroll_idx - 1)
-                            last_scroll_dir = "UP"
-                            scroll_feedback_until = now + 0.85
-                        elif pdf_doc is not None and app_mode == 'READ':
-                            scroll_pdf_by(-SCROLL_STEP_PX)
-                            last_scroll_dir = "UP"
-                            scroll_feedback_until = now + 0.85
+            reset_touchpad_tracking()
+            reset_palm_erase()
 
             if browser_open:
-                mode = f"FILE BROWSER [{flick_state}] - HOOK/LIFT INDEX + RETURN TO SCROLL"
-                reset_stroke_history()
-            elif app_mode == 'READ':
-                if now < scroll_feedback_until:
-                    mode = f"READ MODE: 1 SCROLL {last_scroll_dir}!"
-                elif flick_state == "FLICKED_UP":
-                    mode = "READ MODE: FLICKED UP -> RETURN TO NEUTRAL FOR 1 SCROLL UP"
-                elif flick_state == "FLICKED_DOWN":
-                    mode = "READ MODE: HOOKED DOWN -> RETURN TO NEUTRAL FOR 1 SCROLL DOWN"
-                else:
-                    mode = "READ MODE [READY] (Index Flick Up/Down | Mouse Drag/Wheel/Click)"
                 if shape_start is not None:
                     commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
                     shape_start = None
                 reset_stroke_history()
-            else:
+                browser_sel_x, browser_sel_y = smooth_selection_cursor(raw_x, raw_y)
+                mode = f"CAM #{active_cam_idx} | BROWSER: 1 INDEX CHOOSES FILE/FOLDER"
+            elif app_mode == "WRITE":
+                armed_target = None
                 speed_tag = "FAST TRACK" if hand_speed_px > 20.0 else "PRECISION"
-                mode = f"WRITE MODE ({current_tool} | {speed_tag})"
-                if current_tool == 'FREE':
+                mode = f"CAM #{active_cam_idx} | WRITE ({current_tool} | {speed_tag})"
+                if current_tool == "FREE":
                     if prev_x is None:
                         save_undo_state(current_page)
                         prev_x, prev_y = smooth_x, smooth_y
                     elif mid_x is None:
                         mid_x, mid_y = smooth_x, smooth_y
-                        cv2.line(canvas, (int(prev_x), int(prev_y)), (int(mid_x), int(mid_y)),
-                                 current_color, 5, cv2.LINE_AA)
+                        cv2.line(
+                            canvas,
+                            (int(prev_x), int(prev_y)),
+                            (int(mid_x), int(mid_y)),
+                            current_color,
+                            5,
+                            cv2.LINE_AA,
+                        )
                     else:
-                        draw_smooth_stroke(canvas, (prev_x, prev_y), (mid_x, mid_y),
-                                           (smooth_x, smooth_y), current_color, 5)
+                        draw_smooth_stroke(
+                            canvas,
+                            (prev_x, prev_y),
+                            (mid_x, mid_y),
+                            (smooth_x, smooth_y),
+                            current_color,
+                            5,
+                        )
                         prev_x, prev_y = mid_x, mid_y
                         mid_x, mid_y = smooth_x, smooth_y
-                elif current_tool in ('LINE', 'RECT', 'CIRCLE'):
+                elif current_tool in ("LINE", "RECT", "CIRCLE"):
                     if shape_start is None:
                         save_undo_state(current_page)
                         shape_start = (smooth_x, smooth_y)
                     commit_shape(preview_layer, current_tool, shape_start, (smooth_x, smooth_y), current_color)
-
-        # 3. TWO FINGERS UP -> Toolbar Selection & Horizontal Page Swipe
-        elif two_fingers_up:
-            mode = "AIR CURSOR (TOOLBAR / SWIPE PAGE)"
-            palm_x_history.clear()
-            base_tip_offset_y = None
-            flick_state = "NEUTRAL"
-
-            if shape_start is not None:
-                commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
-                shape_start = None
-            reset_stroke_history()
-
-            if (now - last_ui_action_time) > 0.65:
-                if handle_toolbar_click(smooth_x, smooth_y) or handle_pdf_side_controls(smooth_x, smooth_y):
-                    last_ui_action_time = now
-
-            if prev_touch_x is not None and pdf_doc is not None and not browser_open:
-                dx = smooth_x - prev_touch_x
-                if abs(dx) > 65 and (now - last_ui_action_time) > PAGE_TURN_COOLDOWN:
-                    if dx < 0 and current_page < total_pages - 1:
-                        change_pdf_page(1)
-                        last_ui_action_time = now
-                    elif dx > 0 and current_page > 0:
-                        change_pdf_page(-1)
-                        last_ui_action_time = now
-
-            prev_touch_x, prev_touch_y = smooth_x, smooth_y
-
-        # 4. OPEN HAND -> Palm Shake Eraser (in WRITE mode only)
-        else:
-            base_tip_offset_y = None
-            flick_state = "NEUTRAL"
-            if shape_start is not None:
-                commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
-                shape_start = None
-            reset_stroke_history()
-            prev_touch_x, prev_touch_y = None, None
-
-            palm_cx = int(landmarks[9].x * w)
-            palm_cy = int(landmarks[9].y * h)
-
-            if app_mode == 'WRITE' and is_palm_shaking(landmarks[9].x, now):
-                mode = "PALM SHAKE ERASER"
-                cv2.circle(canvas, (palm_cx, palm_cy), 55, (0, 0, 0), -1)
-                cv2.circle(preview_layer, (palm_cx, palm_cy), 55, (255, 255, 255), 2)
             else:
-                mode = "HAND OPEN (SHAKE PALM TO ERASE IN WRITE MODE)"
+                armed_target = None
+                if shape_start is not None:
+                    commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
+                    shape_start = None
+                reset_stroke_history()
+                mode = f"CAM #{active_cam_idx} | 1 INDEX: DRAW | PALM: ERASE | 2 FINGERS: SELECT"
+
+        else:
+            reset_touchpad_tracking()
+            reset_air_selection()
+            reset_stroke_history()
+            reset_palm_erase()
+            mode = f"CAM #{active_cam_idx} | 1 INDEX: DRAW | PALM: ERASE | 2 FINGERS: SELECT | FIST: LOCK"
+
     else:
-        if shape_start is not None and smooth_x is not None:
-            commit_shape(canvas, current_tool, shape_start, (smooth_x, smooth_y), current_color)
-            shape_start = None
         reset_stroke_history()
-        smooth_x, smooth_y = None, None
-        prev_touch_x, prev_touch_y = None, None
-        base_tip_offset_y = None
-        flick_state = "NEUTRAL"
-        prev_palm_pos = None
-        palm_x_history.clear()
+        reset_touchpad_tracking()
+        reset_air_selection()
+        reset_palm_erase()
 
-    # Compose Base Layer (PDF Viewport or Live Webcam)
-    if pdf_doc is not None:
-        base_display = compose_pdf_viewport()
-        if show_camera_pip:
-            pip_w, pip_h = 220, 124
-            pip = cv2.resize(frame, (pip_w, pip_h))
-            base_display[h - pip_h - 35:h - 35, w - pip_w - 15:w - 15] = pip
-            cv2.rectangle(base_display, (w - pip_w - 15, h - pip_h - 35), (w - 15, h - 35), (255, 255, 255), 1)
+    canvas = page_canvases[current_page]
+
+    # Compose base display (PDF viewport or camera feed)
+    if pdf_doc is not None and not browser_open:
+        display = compose_pdf_viewport()
     else:
-        base_display = frame.copy()
+        if show_dip_preview:
+            display = cv2.cvtColor(blurred_image, cv2.COLOR_GRAY2BGR)
+        else:
+            display = original_image.copy()
 
-    # Merge Ink + Shape Preview onto Base Layer
-    combined_ink = cv2.add(page_canvases[current_page], preview_layer)
-    gray = cv2.cvtColor(combined_ink, cv2.COLOR_BGR2GRAY)
-    _, ink_mask = cv2.threshold(gray, 1, 255, cv2.THRESH_BINARY)
-    output = cv2.add(cv2.bitwise_and(base_display, base_display, mask=cv2.bitwise_not(ink_mask)), combined_ink)
+    # Draw full 21-point hand skeleton (green lines + red joint dots)
+    if show_hand_skeleton and not show_dip_preview and not (pdf_doc is not None and not browser_open):
+        detector.drawLandmarks(display, radius=4)
 
-    draw_toolbar(output)
+    # Merge persistent ink + live shape preview
+    combined_ink = cv2.add(canvas, preview_layer)
+    ink_mask = cv2.cvtColor(combined_ink, cv2.COLOR_BGR2GRAY) > 0
+    display[ink_mask] = combined_ink[ink_mask]
+
+    draw_toolbar(display)
+    process_air_selection(display, active_sel_x, active_sel_y, now, bool(len(lmList) == 21 and two_fingers_up))
 
     if browser_open:
-        draw_file_browser(output, smooth_x, smooth_y, single_finger_active, now)
+        draw_file_browser(
+            display,
+            browser_sel_x,
+            browser_sel_y,
+            bool(len(lmList) == 21 and index_only_posture),
+            now,
+        )
 
-    # Render Hand Cursor Indicator
-    if smooth_x is not None and smooth_y is not None:
-        cx, cy = int(round(smooth_x)), int(round(smooth_y))
-        if flick_state == "FLICKED_UP":
-            cursor_col = (255, 180, 0)
-        elif flick_state == "FLICKED_DOWN":
-            cursor_col = (0, 140, 255)
-        elif single_finger_active:
-            cursor_col = (0, 255, 180) if app_mode == 'READ' else current_color
-        else:
-            cursor_col = (0, 255, 255)
-        cv2.circle(output, (cx, cy), 9, cursor_col, -1)
-        cv2.circle(output, (cx, cy), 11, (255, 255, 255), 2)
-        if flick_state != "NEUTRAL":
-            cv2.putText(output, flick_state, (cx + 15, cy + 5),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, cursor_col, 2)
+    # Draw cursor / eraser indicator
+    if palm_erasing_active and palm_erase_x is not None and palm_erase_y is not None:
+        cv2.circle(display, (int(palm_erase_x), int(palm_erase_y)), PALM_ERASE_RADIUS, (0, 255, 255), 2)
+    elif browser_open and len(lmList) == 21 and browser_sel_x is not None and browser_sel_y is not None:
+        cv2.circle(display, (int(browser_sel_x), int(browser_sel_y)), 11, (0, 255, 180), 2)
+        cv2.circle(display, (int(browser_sel_x), int(browser_sel_y)), 3, (0, 255, 255), -1)
+    elif len(lmList) == 21 and two_fingers_up and active_sel_x is not None and active_sel_y is not None:
+        cv2.circle(display, (int(active_sel_x), int(active_sel_y)), 11, (0, 255, 255), 2)
+        cv2.circle(display, (int(active_sel_x), int(active_sel_y)), 3, (0, 255, 180), -1)
+    elif (
+        len(lmList) == 21
+        and smooth_x is not None
+        and smooth_y is not None
+        and app_mode == "WRITE"
+        and not browser_open
+    ):
+        cv2.circle(display, (int(smooth_x), int(smooth_y)), 8, current_color, 2)
 
-    # Render Explicit Physical Mouse Crosshair Cursor
-    if mouse_x is not None and mouse_y is not None:
-        cv2.line(output, (mouse_x - 10, mouse_y), (mouse_x + 10, mouse_y), (255, 255, 255), 2)
-        cv2.line(output, (mouse_x, mouse_y - 10), (mouse_x, mouse_y + 10), (255, 255, 255), 2)
-        cv2.circle(output, (mouse_x, mouse_y), 5, (255, 0, 220), -1)
+    # FPS calculation & bottom status bar
+    cTime = time.time()
+    fps = 1.0 / max(cTime - pTime, 1e-6)
+    pTime = cTime
 
-    footer = f"{mode} | Mouse: Click/Drag/Wheel | [M] Read/Write | [X] Close PDF | [ESC] Exit"
-    cv2.putText(output, footer, (15, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (235, 235, 235), 1)
+    active_notice = status_notice if now < status_notice_until else ""
+    cv2.rectangle(display, (0, h - 32), (w, h), (18, 18, 18), -1)
+    status_msg = (
+        f"FPS: {int(fps)} | {mode} | "
+        f"[C] Cam [Z] Undo [Y] Redo [K] Clear [H] Skeleton [M] Mode [P] PIP [D] DIP [Q] Quit"
+    )
+    if active_notice:
+        status_msg = f"{active_notice}  ||  {status_msg}"
+    cv2.putText(display, status_msg, (12, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1)
 
-    cv2.imshow(WINDOW_NAME, output)
-    # DIP Processing Preview
-    if show_dip_preview:
-        original_small = cv2.resize(original_image, (400, 225))
-        gray_small = cv2.resize(gray_image, (400, 225))
-        blur_small = cv2.resize(blurred_image, (400, 225))
+    # Optional Picture-in-Picture camera preview when reading a PDF
+    if pdf_doc is not None and show_camera_pip and not browser_open:
+        pip_w, pip_h = 224, 126
+        pip = original_image.copy()
+        if show_hand_skeleton:
+            detector.drawLandmarks(pip, radius=3)
+        pip = cv2.resize(pip, (pip_w, pip_h), interpolation=cv2.INTER_AREA)
+        px1, py1 = 12, h - pip_h - 42
+        display[py1:py1 + pip_h, px1:px1 + pip_w] = pip
+        cv2.rectangle(display, (px1, py1), (px1 + pip_w, py1 + pip_h), (0, 200, 255), 2)
 
-        gray_small = cv2.cvtColor(gray_small, cv2.COLOR_GRAY2BGR)
-        blur_small = cv2.cvtColor(blur_small, cv2.COLOR_GRAY2BGR)
-
-        cv2.putText(original_small, "ORIGINAL", (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-        cv2.putText(gray_small, "GRAYSCALE", (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-        cv2.putText(blur_small, "GAUSSIAN BLUR", (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-        dip_preview = np.hstack((original_small, gray_small, blur_small))
-        cv2.imshow("DIP Processing Stages", dip_preview)
+    cv2.imshow(WINDOW_NAME, display)
 
     key = cv2.waitKey(1) & 0xFF
-    # Check if DIP preview window was closed
-    if show_dip_preview:
-        if cv2.getWindowProperty(
-            "DIP Processing Stages",
-            cv2.WND_PROP_VISIBLE
-        ) < 1:
-            show_dip_preview = False
-
-    # Press P to show/hide DIP preview        
-    if key == ord('r'):
-        show_dip_preview = not show_dip_preview
-        if not show_dip_preview:
-            cv2.destroyWindow("DIP Processing Stages")
-
-    elif key == ord('u'):
-        print("UNDO PRESSED")
-        undo_action(current_page)
-
-    elif key == ord('y'):
-        print("REDO PRESSED")
-        redo_action(current_page)
-
-    elif key == 27:
+    if key in (ord("q"), ord("Q"), 27):
         break
-
-    elif key == ord('m'):
-        app_mode = 'READ' if app_mode == 'WRITE' else 'WRITE'
-
-    elif key == ord('x'):
-        close_pdf_file()
-
-    elif key == ord('c') and app_mode == 'WRITE':
-        page_canvases[current_page] = np.zeros((h, w, 3), dtype=np.uint8)
-
-    elif key == ord('v'):
+    elif key in (ord("c"), ord("C")):
+        switch_camera()
+    elif key in (ord("z"), ord("Z")):
+        undo_action(current_page)
+    elif key in (ord("y"), ord("Y")):
+        redo_action(current_page)
+    elif key in (ord("k"), ord("K")):
+        clear_page_canvas(current_page)
+    elif key in (ord("h"), ord("H")):
+        show_hand_skeleton = not show_hand_skeleton
+    elif key in (ord("m"), ord("M")):
+        app_mode = "READ" if app_mode == "WRITE" else "WRITE"
+    elif key in (ord("p"), ord("P")):
         show_camera_pip = not show_camera_pip
+    elif key in (ord("d"), ord("D")):
+        show_dip_preview = not show_dip_preview
 
-    elif key == ord('o'):
-        browser_open = not browser_open
-        if browser_open:
-            dir_items = refresh_directory(current_dir)
-
-    elif key in (81, ord('a')):
-        change_pdf_page(-1)
-
-    elif key in (83, ord('d')):
-        change_pdf_page(1)
-
+detector.close()
+close_pdf_file()
 cap.release()
 cv2.destroyAllWindows()
