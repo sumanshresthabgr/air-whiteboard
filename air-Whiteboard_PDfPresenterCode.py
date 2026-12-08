@@ -772,7 +772,7 @@ def reset_air_selection():
     cursor_x, cursor_y = None, None
     reset_dwell_state()
 
-
+//
 def get_active_tools():
     active = list(tools)
     if pdf_doc is not None:
